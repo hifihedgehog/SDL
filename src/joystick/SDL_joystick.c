@@ -669,6 +669,8 @@ static Uint32 initial_guitar_devices[] = {
     MAKE_VIDPID(0x1430, 0x02a7), // Guitar Hero Wireless Guitar (Linux)
     MAKE_VIDPID(0x1430, 0x0705), // Guitar Hero 5 Guitar
     MAKE_VIDPID(0x1430, 0x070B), // Guitar Hero Live Guitar
+    MAKE_VIDPID(0x1430, 0x079B), // Xbox One Guitar Hero Live Guitar
+    MAKE_VIDPID(0x1430, 0x07BB), // PS4 Guitar Hero Live Guitar
     MAKE_VIDPID(0x1430, 0x4734), // Guitar Hero World Tour Kiosk
     MAKE_VIDPID(0x1430, 0x4748), // RedOctane Guitar Hero X-plorer
     MAKE_VIDPID(0x1bad, 0x0004), // Wii RB1 Guitar (Uses PS3 protocol)
@@ -4678,7 +4680,30 @@ static SDL_JoystickType SDL_GetJoystickGUIDType(SDL_GUID guid)
     }
 
     if (SDL_IsJoystickXInput(guid)) {
-        return SDL_GetJoystickTypeForXInputSubType(guid.data[15]);
+        // XInput GUID, get the type based on the XInput device subtype
+        switch (guid.data[15]) {
+        case 0x01: // XINPUT_DEVSUBTYPE_GAMEPAD
+            return SDL_JOYSTICK_TYPE_GAMEPAD;
+        case 0x02: // XINPUT_DEVSUBTYPE_WHEEL
+            return SDL_JOYSTICK_TYPE_WHEEL;
+        case 0x03: // XINPUT_DEVSUBTYPE_ARCADE_STICK
+            return SDL_JOYSTICK_TYPE_ARCADE_STICK;
+        case 0x04: // XINPUT_DEVSUBTYPE_FLIGHT_STICK
+            return SDL_JOYSTICK_TYPE_FLIGHT_STICK;
+        case 0x05: // XINPUT_DEVSUBTYPE_DANCE_PAD
+            return SDL_JOYSTICK_TYPE_DANCE_PAD;
+        case 0x06: // XINPUT_DEVSUBTYPE_GUITAR
+        case 0x07: // XINPUT_DEVSUBTYPE_GUITAR_ALTERNATE
+        case 0x0B: // XINPUT_DEVSUBTYPE_GUITAR_BASS
+        case 0x19: // Rock Band 3 Pro guitar, outside the XInput set
+            return SDL_JOYSTICK_TYPE_GUITAR;
+        case 0x08: // XINPUT_DEVSUBTYPE_DRUM_KIT
+            return SDL_JOYSTICK_TYPE_DRUM_KIT;
+        case 0x13: // XINPUT_DEVSUBTYPE_ARCADE_PAD
+            return SDL_JOYSTICK_TYPE_ARCADE_PAD;
+        default:
+            return SDL_JOYSTICK_TYPE_UNKNOWN;
+        }
     }
 
     if (SDL_IsJoystickGameInput(guid)) {
