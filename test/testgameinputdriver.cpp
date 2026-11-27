@@ -41,8 +41,12 @@
    5. Devices reported during a quit, or reported and never queried, are
       dropped with their references.
    6. A flood of callbacks while queries run.
+   7. Background input, for hifihedgehog/SDL#54: never turned on at the
+      start or by listing devices, on at the first joystick open, off when
+      the last one closes, untouched by an open that fails, off at a quit
+      that finds a joystick open, and counted from zero after a new start.
 
-   --hotplug runs only scenarios 3, 4, the second half of 5, and 6, which
+   --hotplug runs only scenarios 3, 4, the second half of 5, 6 and 7, which
    never hold a callback inside GameInput's dispatch. */
 
 #define SDL_MAIN_HANDLED
@@ -174,9 +178,11 @@ public:
     IFACEMETHODIMP_(void) GetFirmwareVersion(GameInputVersion *version) override { Unexpected(); SDL_zerop(version); }
     IFACEMETHODIMP_(void) GetDeviceRootId(APP_LOCAL_DEVICE_ID *deviceRootId) override { Unexpected(); SDL_zerop(deviceRootId); }
     IFACEMETHODIMP_(GameInputDeviceFamily) GetDeviceFamily() override { Unexpected(); return (GameInputDeviceFamily)0; }
-    IFACEMETHODIMP_(GameInputRumbleMotors) GetSupportedRumbleMotors() override { Unexpected(); return (GameInputRumbleMotors)0; }
-    IFACEMETHODIMP_(GameInputSystemButtons) GetSupportedSystemButtons() override { Unexpected(); return (GameInputSystemButtons)0; }
-    IFACEMETHODIMP_(GameInputLightingGroups) GetSupportedLightingGroups() override { Unexpected(); return (GameInputLightingGroups)0; }
+    // Read at a joystick open: an instrument has no rumble, no share button
+    // (asked since SDL_IsJoystickXboxSeriesX lists its IDs) and no lights
+    IFACEMETHODIMP_(GameInputRumbleMotors) GetSupportedRumbleMotors() override { return GameInputRumbleNone; }
+    IFACEMETHODIMP_(GameInputSystemButtons) GetSupportedSystemButtons() override { return GameInputSystemButtonNone; }
+    IFACEMETHODIMP_(GameInputLightingGroups) GetSupportedLightingGroups() override { return GameInputLightingGroupUnknown; }
     IFACEMETHODIMP_(uint32_t) GetSupportedLightingGroupSize(GameInputLightingGroups group) override { Unexpected(); return 0; }
     // A record's container ID, read when it is prepared
     IFACEMETHODIMP_(void) GetContainerId(GUID *containerId) override { SDL_zerop(containerId); }
@@ -257,6 +263,7 @@ public:
     bool register_fails = false;
     SDL_AtomicInt registrations;
     SDL_AtomicInt unregistrations;
+    char background[64] = {}; // EnableBackgroundInput calls in order: 1 on, 0 off
 
     IFACEMETHODIMP QueryInterface(REFIID riid, void **ppv) override
     {
@@ -272,7 +279,10 @@ public:
     IFACEMETHODIMP RegisterDeviceCallback(IGameInputDevice *device, GameInputKind inputKind, void *callbackContext, GameInputDeviceCallback callbackFunc, GameInputCallbackToken *callbackToken) override;
     IFACEMETHODIMP_(bool) UnregisterCallback(GameInputCallbackToken callbackToken) override;
     IFACEMETHODIMP_(uint64_t) GetCurrentTimestamp() override { return 0; }
-    IFACEMETHODIMP_(void) EnableBackgroundInput(bool enable) override {}
+    IFACEMETHODIMP_(void) EnableBackgroundInput(bool enable) override
+    {
+        SDL_strlcat(background, enable ? "1" : "0", sizeof(background));
+    }
 
     IFACEMETHODIMP GetCurrentReading(GameInputKind inputKind, IGameInputDevice *device, IGameInputReading **reading) override
     {
@@ -340,6 +350,24 @@ SDL_Thread *s_flood;
 int s_flood_device;
 int s_flood_count;
 char s_log[512];
+
+// SDL's allocator, wrapped so that one joystick open can run out of memory
+SDL_malloc_func s_malloc;
+SDL_calloc_func s_calloc;
+SDL_realloc_func s_realloc;
+SDL_free_func s_free;
+bool s_fail_open;   // The next open's allocation fails
+int s_failed_opens; // Opens whose allocation failed
+
+void *SDLCALL FailingCalloc(size_t nmemb, size_t size)
+{
+    if (s_fail_open && nmemb == 1 && size == sizeof(GAMEINPUT_InternalJoystickHwdata)) {
+        s_fail_open = false;
+        ++s_failed_opens;
+        return NULL;
+    }
+    return s_calloc(nmemb, size);
+}
 
 // Runs one callback on the calling thread, as GameInput's dispatch thread does
 void Dispatch(int device, bool connect)
@@ -565,6 +593,7 @@ static void Begin(const char *name, bool available, bool register_fails)
         s_async_done = SDL_CreateSemaphore(0);
     }
     s_gameinput.register_fails = register_fails;
+    s_gameinput.background[0] = '\0';
     SDL_SetAtomicInt(&s_gameinput.registrations, 0);
     SDL_SetAtomicInt(&s_gameinput.unregistrations, 0);
     SDL_SetAtomicInt(&s_unexpected, 0);
@@ -714,6 +743,13 @@ static void Finish(void)
     CHECK(!SDL_GetAtomicInt(&s_gameinput.registered), "the callback stayed registered");
     CHECK(s_quits == s_inits, "GameInput was started %d times and quit %d times", s_inits, s_quits);
     CHECK(SDL_GetAtomicInt(&s_unexpected) == 0, "%d calls the driver has no use for", SDL_GetAtomicInt(&s_unexpected));
+    // Background input is left off: no call, or an off after the last on
+    {
+        const size_t calls = SDL_strlen(s_gameinput.background);
+
+        CHECK(calls == 0 || s_gameinput.background[calls - 1] == '0',
+              "background input was left on, calls \"%s\"", s_gameinput.background);
+    }
 }
 
 static void TestHotplug(void)
@@ -878,6 +914,135 @@ static void TestQuitDuringCallback(void)
     Finish();
 }
 
+/* Opens the kept record of a scripted device under the joystick lock, as
+   SDL_OpenJoystick does */
+static bool OpenJoystick(SDL_Joystick *joystick, int device)
+{
+    SDL_JoystickDevice *record = NULL;
+    bool result = false;
+    int i;
+
+    SDL_zerop(joystick);
+    SDL_LockJoysticks();
+    for (i = 0; i < s_published_count; ++i) {
+        if (RecordLetter(s_published[i]) == 'A' + device) {
+            record = s_published[i];
+        }
+    }
+    if (record) {
+        result = SDL_GAMEINPUT_JoystickDriver.Open(joystick, record);
+    } else {
+        Unexpected();
+    }
+    SDL_UnlockJoysticks();
+    return result;
+}
+
+static void CloseJoystick(SDL_Joystick *joystick)
+{
+    SDL_LockJoysticks();
+    SDL_GAMEINPUT_JoystickDriver.Close(joystick);
+    SDL_UnlockJoysticks();
+}
+
+static void ExpectBackground(const char *calls)
+{
+    CHECK(SDL_strcmp(s_gameinput.background, calls) == 0, "EnableBackgroundInput calls \"%s\", expected \"%s\"",
+          s_gameinput.background, calls);
+}
+
+static void TestBackgroundInput(void)
+{
+    SDL_Joystick first, second;
+    LONG refs;
+    int a, b;
+
+    Begin("no background input at the start or while listing", true, false);
+    a = AddDevice(false);
+    b = AddDevice(true);
+    CHECK(Start(), "the driver did not start: %s", SDL_GetError());
+    ExpectBackground("");
+    Deliver();
+    Query();
+    Expect("+A +B ", "AB");
+    ExpectBackground("");
+
+    gi_scenario = "an open that fails";
+    refs = s_devices[a].refs;
+    s_fail_open = true;
+    CHECK(!OpenJoystick(&first, a), "the open succeeded with its allocation refused");
+    CHECK(s_failed_opens == 1 && !s_fail_open, "%d opens ran out of memory", s_failed_opens);
+    CHECK(s_devices[a].refs == refs, "the failed open changed the device's references from %ld to %ld", refs, s_devices[a].refs);
+    ExpectBackground("");
+
+    gi_scenario = "the first open turns background input on";
+    CHECK(OpenJoystick(&first, a), "the open failed: %s", SDL_GetError());
+    ExpectBackground("1");
+
+    gi_scenario = "a second open changes nothing";
+    CHECK(OpenJoystick(&second, b), "the second open failed: %s", SDL_GetError());
+    ExpectBackground("1");
+
+    gi_scenario = "the first of two closes changes nothing";
+    CloseJoystick(&first);
+    ExpectBackground("1");
+
+    gi_scenario = "the last close turns background input off";
+    CloseJoystick(&second);
+    ExpectBackground("10");
+
+    gi_scenario = "an open after the last close turns it on again";
+    CHECK(OpenJoystick(&first, b), "the open failed: %s", SDL_GetError());
+    ExpectBackground("101");
+    CloseJoystick(&first);
+    ExpectBackground("1010");
+
+    gi_scenario = "a quit with no joystick open";
+    Stop();
+    ExpectBackground("1010");
+    Expect("", "");
+    Finish();
+
+    /* SDL_QuitJoysticks closes every joystick before the drivers quit. A quit
+       that finds one open still leaves background input off, a close after it
+       calls nothing, and the next start counts from zero. */
+    Begin("a quit that finds a joystick open", true, false);
+    a = AddDevice(false);
+    CHECK(Start(), "the driver did not start: %s", SDL_GetError());
+    Deliver();
+    Query();
+    Expect("+A ", "A");
+    CHECK(OpenJoystick(&first, a), "the open failed: %s", SDL_GetError());
+    ExpectBackground("1");
+    Stop();
+    ExpectBackground("10");
+
+    gi_scenario = "a start after that quit counts from zero";
+    s_event_count = 0;
+    Connect(a);
+    CHECK(Start(), "the driver did not start again: %s", SDL_GetError());
+    Deliver();
+    Query();
+    Expect("+A ", "A");
+    CHECK(OpenJoystick(&second, a), "the open failed: %s", SDL_GetError());
+    ExpectBackground("101");
+    CloseJoystick(&second);
+    ExpectBackground("1010");
+
+    gi_scenario = "a close of the joystick the quit found open";
+    CloseJoystick(&first);
+    ExpectBackground("1010");
+    // The count did not go below zero: the next open turns it on again
+    CHECK(OpenJoystick(&second, a), "the open failed: %s", SDL_GetError());
+    ExpectBackground("10101");
+    CloseJoystick(&second);
+    ExpectBackground("101010");
+    Stop();
+    ExpectBackground("101010");
+    Expect("", "");
+    Finish();
+}
+
 static void TestCallbacksUnderLock(void)
 {
     Begin("callbacks while another thread holds the joystick lock", true, false);
@@ -904,6 +1069,13 @@ int main(int argc, char *argv[])
 {
     const bool hotplug_only = (argc > 1 && SDL_strcmp(argv[1], "--hotplug") == 0);
 
+    // Before any allocation. Every call but one open's goes to SDL's own functions.
+    SDL_GetMemoryFunctions(&s_malloc, &s_calloc, &s_realloc, &s_free);
+    if (!SDL_SetMemoryFunctions(s_malloc, FailingCalloc, s_realloc, s_free)) {
+        printf("SDL_SetMemoryFunctions failed: %s\n", SDL_GetError());
+        return 1;
+    }
+
     if (!SDL_Init(0)) {
         printf("SDL_Init failed: %s\n", SDL_GetError());
         return 1;
@@ -916,6 +1088,7 @@ int main(int argc, char *argv[])
     TestRegistrationFailure();
     TestQuitDropsQueue();
     TestFlood();
+    TestBackgroundInput();
     if (!hotplug_only) {
         TestQuitDuringCallback();
         TestCallbacksUnderLock();
