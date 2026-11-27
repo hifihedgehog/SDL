@@ -82,6 +82,15 @@ static IGameInputDevice **g_GameInputDevices;
 static int g_GameInputDeviceCount;
 static GameInputCallbackToken g_GameInputCallbackToken;
 static Uint64 g_GameInputTimestampOffset;
+#if GAMEINPUT_API_VERSION >= 4
+/* PadForge fork (hifihedgehog/SDL#54): background input is on only while at
+   least one GameInput joystick is open. With it on and any device callback
+   registered, GameInputRedist.dll 4.0.306 runs its "GameInput (XInputDevice)"
+   thread, which polls XInput at the system timer rate for the life of the
+   process, whether or not a GameInput joystick exists. Listing devices needs
+   no background input. Open, close and quit run under the joystick lock. */
+static int g_GameInputOpenJoysticks;
+#endif
 
 #if GAMEINPUT_API_VERSION < 4
 static const GameInputDeviceInfo *GAMEINPUT_GetGameInputDeviceInfo(IGameInputDevice *pDevice)
@@ -553,11 +562,7 @@ static bool GAMEINPUT_JoystickInit(void)
 
     g_GameInputInitialized = true;
 
-    // Allow background controller input
-    // SDL manages focus policy at a higher level, so we can set this unconditionally.
-#if GAMEINPUT_API_VERSION >= 4
-    g_pGameInput->EnableBackgroundInput(true);
-#endif
+    // Background input waits for the first open joystick (g_GameInputOpenJoysticks)
 
     GameInputKind kind = GameInputKindUnknown;
     if (SDL_GetHintBoolean(SDL_HINT_JOYSTICK_GAMEINPUT, SDL_GAMEINPUT_DEFAULT)) {
@@ -804,6 +809,12 @@ static bool GAMEINPUT_JoystickOpen(SDL_Joystick *joystick, SDL_JoystickDevice *d
 
     if (pDevice->GetSupportedInput() & GameInputKindTouch) {
         // FIXME: Need to add touch support
+    }
+
+    // The first open joystick turns background input on. SDL manages focus
+    // policy at a higher level, so an open joystick reads in the background.
+    if (g_GameInputOpenJoysticks++ == 0 && g_pGameInput) {
+        g_pGameInput->EnableBackgroundInput(true);
     }
 #endif // GAMEINPUT_API_VERSION >= 4
 
@@ -1228,10 +1239,27 @@ static void GAMEINPUT_JoystickClose(SDL_Joystick *joystick)
     SDL_free(hwdata);
 
     joystick->hwdata = NULL;
+
+#if GAMEINPUT_API_VERSION >= 4
+    // The last open joystick turns background input off again
+    if (g_GameInputOpenJoysticks > 0 && --g_GameInputOpenJoysticks == 0 && g_pGameInput) {
+        g_pGameInput->EnableBackgroundInput(false);
+    }
+#endif
 }
 
 static void GAMEINPUT_JoystickQuit(void)
 {
+#if GAMEINPUT_API_VERSION >= 4
+    // SDL_QuitJoysticks closes every joystick first. Any count left over
+    // turns background input off before the instance is released, since the
+    // XInput firmware module can still hold it.
+    if (g_GameInputOpenJoysticks > 0 && g_pGameInput) {
+        g_pGameInput->EnableBackgroundInput(false);
+    }
+    g_GameInputOpenJoysticks = 0;
+#endif
+
     if (g_pGameInput) {
         // free the callback
         if (g_GameInputCallbackToken) {
