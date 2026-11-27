@@ -66,6 +66,10 @@ typedef __x_ABI_CWindows_CDevices_CBluetooth_CAdvertisement_CIBluetoothLEAdverti
 typedef __x_ABI_CWindows_CDevices_CBluetooth_CAdvertisement_CIBluetoothLEAdvertisement                   BleAdvertisement;
 typedef enum __x_ABI_CWindows_CDevices_CBluetooth_CAdvertisement_CBluetoothLEAdvertisementWatcherStatus   BleWatcherStatus;
 typedef __x_ABI_CWindows_CDevices_CBluetooth_CAdvertisement_CIBluetoothLEManufacturerData                BleMfgData;
+typedef __x_ABI_CWindows_CDevices_CBluetooth_CAdvertisement_CIBluetoothLEAdvertisementFilter             BleFilter;
+typedef __x_ABI_CWindows_CDevices_CBluetooth_CAdvertisement_CIBluetoothLEAdvertisementBytePattern        BlePattern;
+typedef __x_ABI_CWindows_CDevices_CBluetooth_CAdvertisement_CIBluetoothLEAdvertisementBytePatternFactory BlePatternFactory;
+typedef __FIVector_1_Windows__CDevices__CBluetooth__CAdvertisement__CBluetoothLEAdvertisementBytePattern BlePatternVector;
 typedef __x_ABI_CWindows_CDevices_CBluetooth_CIBluetoothLEDeviceStatics                    BleDeviceStatics;
 typedef __x_ABI_CWindows_CDevices_CBluetooth_CIBluetoothLEDevice                           BleDevice;
 typedef __x_ABI_CWindows_CDevices_CBluetooth_CIBluetoothLEDevice2                          BleDevice2;
@@ -118,6 +122,10 @@ typedef __x_ABI_CWindows_CFoundation_CIClosable                                 
 // ---------------------------------------------------------------------------
 DEFINE_GUID(IID_BleWatcher,       0xa6ac336f, 0xf3d3, 0x4297, 0x8d, 0x6c, 0xc8, 0x1e, 0xa6, 0x62, 0x3f, 0x40); // adv.h:2483
 DEFINE_GUID(IID_BleWatcher2,      0x01bf26bc, 0xb164, 0x5805, 0x90, 0xa3, 0xe8, 0xa7, 0x99, 0x7f, 0xf2, 0x25); // adv.h:2567
+// The advertisement filter of each watcher (hifihedgehog/SDL#55)
+DEFINE_GUID(IID_BleFilter,        0x131eb0d3, 0xd04e, 0x47b1, 0x83, 0x7e, 0x49, 0x40, 0x5b, 0xf6, 0xf8, 0x0f); // adv.h:1936
+DEFINE_GUID(IID_BlePatternFactory, 0xc2e24d73, 0xfd5c, 0x4ec3, 0xbe, 0x2a, 0x9c, 0xa6, 0xfa, 0x11, 0xb7, 0xbd); // adv.h:1707
+DEFINE_GUID(IID_BleAdvertisement, 0x066fb2b7, 0x33d1, 0x4e7d, 0x83, 0x67, 0xcf, 0x81, 0xd0, 0xf7, 0x96, 0x53); // adv.h:1590
 // ITypedEventHandler<BluetoothLEAdvertisementWatcher*, BluetoothLEAdvertisementReceivedEventArgs*>
 DEFINE_GUID(IID_BleRecvHandler,   0x90eb4eca, 0xd465, 0x5ea0, 0xa6, 0x1c, 0x03, 0x3c, 0x8c, 0x5e, 0xce, 0xf2); // adv.h:1151
 DEFINE_GUID(IID_BleRecvArgs2,     0x12d9c87b, 0x0399, 0x5f0e, 0xa3, 0x48, 0x53, 0xb0, 0x2b, 0x6b, 0x16, 0x2e); // adv.h:2304
@@ -172,6 +180,7 @@ DEFINE_GUID(IID_AsyncDescriptorsHandler, 0xdf09ae77, 0xf606, 0x53e4, 0x8b, 0xa6,
 #define SDL_BLEGATT_CANCEL_SLICE_MS  50
 #define SDL_BLEGATT_CLOSE_SETTLE_MS  100
 #define SDL_BLEGATT_MAX_LISTENERS    4
+#define SDL_BLEGATT_MAX_WATCHERS     SDL_BLE_MAX_FILTER_BRANCHES
 
 // ---------------------------------------------------------------------------
 // IBufferByteAccess: classic COM interface to reach an IBuffer's raw bytes.
@@ -226,14 +235,32 @@ static struct
     WindowsDeleteString_t WindowsDeleteString;
     WindowsGetStringRawBuffer_t WindowsGetStringRawBuffer;
 
-    // Serializes starting and stopping the watcher. Created by the first Init
-    // and never destroyed, so a late caller never meets a destroyed mutex.
+    // Serializes starting and stopping the watchers. Created by the first
+    // Init and never destroyed, so a late caller never meets a destroyed
+    // mutex.
     SDL_Mutex *watcher_lock;
-    BleWatcher *watcher;
-    EventRegistrationToken received_token;
-    // Under watcher_lock: the watcher's Start succeeded and did not leave it
-    // Aborted, what Start returned, and the status read right after a Start
-    // that succeeded, -1 when none was read. Start fails with the adapter
+    // Under watcher_lock: the watchers that run, one per branch of the union
+    // of the listeners' branches, or one with no filter (hifihedgehog/SDL#55)
+    int nwatchers;
+    BleWatcher *watchers[SDL_BLEGATT_MAX_WATCHERS];
+    EventRegistrationToken received_tokens[SDL_BLEGATT_MAX_WATCHERS];
+    // Under watcher_lock: what the watchers were built for. requested_filtered
+    // is false when a listener takes every advertisement or the union has
+    // more branches than watchers can run. filtered is false when no filter
+    // runs, which also covers a filter that could not be made.
+    bool requested_filtered;
+    int nrequested;
+    SDL_BLEFilterBranch requested[SDL_BLEGATT_MAX_WATCHERS];
+    bool filtered;
+    HRESULT filter_hr; // What failed when a filter could not be made, S_OK otherwise
+    // Under watcher_lock: each listener's branches. A listener with none
+    // takes every advertisement.
+    int listener_nbranches[SDL_BLEGATT_MAX_LISTENERS];
+    SDL_BLEFilterBranch listener_branches[SDL_BLEGATT_MAX_LISTENERS][SDL_BLE_MAX_FILTER_BRANCHES];
+    // Under watcher_lock: every watcher's Start succeeded and none was left
+    // Aborted, what the first failed Start returned, and the status read
+    // right after the first Start that left a watcher Aborted, or after the
+    // last Start, -1 when none was read. Start fails with the adapter
     // disabled (microsoft/WindowsAppSDK#3503) and leaves nothing that scans.
     bool watcher_started;
     HRESULT watcher_hr;
@@ -248,8 +275,8 @@ static struct
     SDL_SpinLock listener_lock;
     SDL_BLEGATTListenerSlot listeners[SDL_BLEGATT_MAX_LISTENERS];
 
-    // Advertisements handed to the listeners since the watcher started, a
-    // count for the log with no device names
+    // Advertisements handed to the listeners since the first listener came,
+    // a count for the log with no device names
     SDL_AtomicInt dispatched;
 
     // Set once the last holder has quit. A connection thread that SDL_Quit
@@ -1208,42 +1235,275 @@ static const struct
 } g_received_vtbl = { (void *)SDL_BLEGATT_Received_QueryInterface, (void *)SDL_BLEGATT_Received_AddRef, (void *)SDL_BLEGATT_Received_Release, (void *)SDL_BLEGATT_Received_Invoke };
 static struct { void *vtbl; } g_received_handler = { (void *)&g_received_vtbl };
 
-// Under gatt.watcher_lock. True when the watcher object was created, as the
-// Switch 2 driver counted its watcher as scanning. gatt.watcher_started says
-// whether it runs: Start moves the watcher to Started, or straight to
-// Aborted when the request fails at once (MicrosoftDocs/winrt-api
-// windows.devices.bluetooth.advertisement/bluetoothleadvertisementwatcher_start_1587696324.md:26),
-// so a watcher Aborted after a Start that succeeded counts as not started,
-// and SDL_BLEGATT_CheckWatcher puts a new one in its place.
-static bool SDL_BLEGATT_StartWatcher(void)
+// Whether two branches ask for the same packets
+static bool SDL_BLEGATT_SameBranch(const SDL_BLEFilterBranch *a, const SDL_BLEFilterBranch *b)
 {
-    BleWatcher2 *watcher2 = NULL;
-    BleWatcherStatus status = BluetoothLEAdvertisementWatcherStatus_Started;
-    HRESULT hr;
-
-    // Start the advertisement watcher.
-    gatt.watcher_started = false;
-    gatt.watcher_status = -1;
-    hr = SDL_BLEGATT_ActivateInstance(RuntimeClass_Windows_Devices_Bluetooth_Advertisement_BluetoothLEAdvertisementWatcher, &IID_BleWatcher, (void **)&gatt.watcher);
-    if (FAILED(hr) || !gatt.watcher) {
-        gatt.watcher = NULL;
-        gatt.watcher_hr = FAILED(hr) ? hr : E_POINTER;
+    if (a->kind != b->kind) {
         return false;
     }
-    __x_ABI_CWindows_CDevices_CBluetooth_CAdvertisement_CIBluetoothLEAdvertisementWatcher_put_ScanningMode(gatt.watcher, BluetoothLEScanningMode_Active);
-    if (SUCCEEDED(__x_ABI_CWindows_CDevices_CBluetooth_CAdvertisement_CIBluetoothLEAdvertisementWatcher_QueryInterface(gatt.watcher, &IID_BleWatcher2, (void **)&watcher2))) {
+    if (a->kind == SDL_BLE_FILTER_SERVICE) {
+        return SDL_memcmp(a->service.bytes, b->service.bytes, sizeof(a->service.bytes)) == 0;
+    }
+    return a->ad_type == b->ad_type && a->offset == b->offset && a->length == b->length &&
+           SDL_memcmp(a->bytes, b->bytes, a->length) == 0;
+}
+
+// A branch a filter can carry. A legacy advertising packet holds at most 31
+// bytes, so a section's data, after its length and type, holds at most 29.
+static bool SDL_BLEGATT_ValidBranch(const SDL_BLEFilterBranch *branch)
+{
+    if (branch->kind == SDL_BLE_FILTER_SERVICE) {
+        return true;
+    }
+    return branch->kind == SDL_BLE_FILTER_BYTES && branch->length >= 1 &&
+           branch->length <= SDL_BLE_FILTER_PATTERN_MAX &&
+           (int)branch->offset + (int)branch->length <= SDL_BLE_FILTER_PATTERN_MAX;
+}
+
+// Under gatt.watcher_lock. The union of the listeners' branches, each once.
+// False when a listener takes every advertisement, when no listener is added,
+// or when the union has more branches than watchers can run.
+static bool SDL_BLEGATT_UnionBranches(SDL_BLEFilterBranch *branches, int *count)
+{
+    bool any = false;
+    int n = 0;
+    int l, b, k;
+
+    *count = 0;
+    for (l = 0; l < SDL_BLEGATT_MAX_LISTENERS; ++l) {
+        if (!gatt.listeners[l].listener) {
+            continue;
+        }
+        any = true;
+        if (gatt.listener_nbranches[l] <= 0) {
+            return false;
+        }
+        for (b = 0; b < gatt.listener_nbranches[l]; ++b) {
+            const SDL_BLEFilterBranch *branch = &gatt.listener_branches[l][b];
+            for (k = 0; k < n; ++k) {
+                if (SDL_BLEGATT_SameBranch(&branches[k], branch)) {
+                    break;
+                }
+            }
+            if (k < n) {
+                continue;
+            }
+            if (n == SDL_BLEGATT_MAX_WATCHERS) {
+                return false;
+            }
+            branches[n++] = *branch;
+        }
+    }
+    *count = n;
+    return any && n > 0;
+}
+
+// The advertisement filter of one branch. Windows combines the conditions
+// inside one filter with AND, so each branch gets a filter, and a watcher, of
+// its own (hifihedgehog/SDL#55). A byte pattern's offset counts from the first
+// byte of the section's data, which for type 0xFF is the low byte of the
+// company ID.
+static HRESULT SDL_BLEGATT_CreateFilter(const SDL_BLEFilterBranch *branch, BleFilter **out)
+{
+    BleFilter *filter = NULL;
+    HRESULT hr;
+
+    *out = NULL;
+    hr = SDL_BLEGATT_ActivateInstance(RuntimeClass_Windows_Devices_Bluetooth_Advertisement_BluetoothLEAdvertisementFilter, &IID_BleFilter, (void **)&filter);
+    if (FAILED(hr) || !filter) {
+        return FAILED(hr) ? hr : E_POINTER;
+    }
+    if (branch->kind == SDL_BLE_FILTER_BYTES) {
+        BlePatternFactory *factory = NULL;
+
+        hr = SDL_BLEGATT_GetActivationFactory(RuntimeClass_Windows_Devices_Bluetooth_Advertisement_BluetoothLEAdvertisementBytePattern, &IID_BlePatternFactory, (void **)&factory);
+        if (SUCCEEDED(hr) && factory) {
+            Buffer *data = SDL_BLEGATT_BufferFromBytes(branch->bytes, branch->length);
+            if (data) {
+                BlePattern *pattern = NULL;
+                hr = __x_ABI_CWindows_CDevices_CBluetooth_CAdvertisement_CIBluetoothLEAdvertisementBytePatternFactory_Create(factory, branch->ad_type, (INT16)branch->offset, data, &pattern);
+                if (SUCCEEDED(hr) && pattern) {
+                    BlePatternVector *patterns = NULL;
+                    hr = __x_ABI_CWindows_CDevices_CBluetooth_CAdvertisement_CIBluetoothLEAdvertisementFilter_get_BytePatterns(filter, &patterns);
+                    if (SUCCEEDED(hr) && patterns) {
+                        hr = __FIVector_1_Windows__CDevices__CBluetooth__CAdvertisement__CBluetoothLEAdvertisementBytePattern_Append(patterns, pattern);
+                        __FIVector_1_Windows__CDevices__CBluetooth__CAdvertisement__CBluetoothLEAdvertisementBytePattern_Release(patterns);
+                    } else if (SUCCEEDED(hr)) {
+                        hr = E_POINTER;
+                    }
+                    __x_ABI_CWindows_CDevices_CBluetooth_CAdvertisement_CIBluetoothLEAdvertisementBytePattern_Release(pattern);
+                } else if (SUCCEEDED(hr)) {
+                    hr = E_POINTER;
+                }
+                __x_ABI_CWindows_CStorage_CStreams_CIBuffer_Release(data);
+            } else {
+                hr = E_OUTOFMEMORY;
+            }
+            __x_ABI_CWindows_CDevices_CBluetooth_CAdvertisement_CIBluetoothLEAdvertisementBytePatternFactory_Release(factory);
+        } else if (SUCCEEDED(hr)) {
+            hr = E_POINTER;
+        }
+    } else if (branch->kind == SDL_BLE_FILTER_SERVICE) {
+        BleAdvertisement *advertisement = NULL;
+
+        hr = __x_ABI_CWindows_CDevices_CBluetooth_CAdvertisement_CIBluetoothLEAdvertisementFilter_get_Advertisement(filter, &advertisement);
+        if (SUCCEEDED(hr) && !advertisement) {
+            // A filter made without one gets an empty advertisement to hold the UUID
+            hr = SDL_BLEGATT_ActivateInstance(RuntimeClass_Windows_Devices_Bluetooth_Advertisement_BluetoothLEAdvertisement, &IID_BleAdvertisement, (void **)&advertisement);
+            if (SUCCEEDED(hr) && advertisement) {
+                hr = __x_ABI_CWindows_CDevices_CBluetooth_CAdvertisement_CIBluetoothLEAdvertisementFilter_put_Advertisement(filter, advertisement);
+            }
+        }
+        if (SUCCEEDED(hr) && advertisement) {
+            __FIVector_1_GUID *uuids = NULL;
+            hr = __x_ABI_CWindows_CDevices_CBluetooth_CAdvertisement_CIBluetoothLEAdvertisement_get_ServiceUuids(advertisement, &uuids);
+            if (SUCCEEDED(hr) && uuids) {
+                GUID uuid;
+                SDL_BLEGATT_GUIDFromUUID(&branch->service, &uuid);
+                hr = __FIVector_1_GUID_Append(uuids, uuid);
+                __FIVector_1_GUID_Release(uuids);
+            } else if (SUCCEEDED(hr)) {
+                hr = E_POINTER;
+            }
+        } else if (SUCCEEDED(hr)) {
+            hr = E_POINTER;
+        }
+        if (advertisement) {
+            __x_ABI_CWindows_CDevices_CBluetooth_CAdvertisement_CIBluetoothLEAdvertisement_Release(advertisement);
+        }
+    } else {
+        hr = E_INVALIDARG;
+    }
+    if (FAILED(hr)) {
+        __x_ABI_CWindows_CDevices_CBluetooth_CAdvertisement_CIBluetoothLEAdvertisementFilter_Release(filter);
+        return hr;
+    }
+    *out = filter;
+    return S_OK;
+}
+
+// A new watcher, not started: active scanning, extended advertisements
+// allowed, and the branch's filter, or no filter for NULL. NULL when an
+// object could not be made, with what failed in *result.
+static BleWatcher *SDL_BLEGATT_CreateWatcher(const SDL_BLEFilterBranch *branch, HRESULT *result)
+{
+    BleWatcher *watcher = NULL;
+    BleWatcher2 *watcher2 = NULL;
+    HRESULT hr;
+
+    hr = SDL_BLEGATT_ActivateInstance(RuntimeClass_Windows_Devices_Bluetooth_Advertisement_BluetoothLEAdvertisementWatcher, &IID_BleWatcher, (void **)&watcher);
+    if (FAILED(hr) || !watcher) {
+        *result = FAILED(hr) ? hr : E_POINTER;
+        return NULL;
+    }
+    if (branch) {
+        BleFilter *filter = NULL;
+        hr = SDL_BLEGATT_CreateFilter(branch, &filter);
+        if (SUCCEEDED(hr)) {
+            hr = __x_ABI_CWindows_CDevices_CBluetooth_CAdvertisement_CIBluetoothLEAdvertisementWatcher_put_AdvertisementFilter(watcher, filter);
+            __x_ABI_CWindows_CDevices_CBluetooth_CAdvertisement_CIBluetoothLEAdvertisementFilter_Release(filter);
+        }
+        if (FAILED(hr)) {
+            __x_ABI_CWindows_CDevices_CBluetooth_CAdvertisement_CIBluetoothLEAdvertisementWatcher_Release(watcher);
+            *result = hr;
+            return NULL;
+        }
+    }
+    // Active scanning: a name can arrive only in a scan response, and the
+    // Myo's service sits at the end of one (hifihedgehog/SDL#55)
+    __x_ABI_CWindows_CDevices_CBluetooth_CAdvertisement_CIBluetoothLEAdvertisementWatcher_put_ScanningMode(watcher, BluetoothLEScanningMode_Active);
+    if (SUCCEEDED(__x_ABI_CWindows_CDevices_CBluetooth_CAdvertisement_CIBluetoothLEAdvertisementWatcher_QueryInterface(watcher, &IID_BleWatcher2, (void **)&watcher2))) {
         __x_ABI_CWindows_CDevices_CBluetooth_CAdvertisement_CIBluetoothLEAdvertisementWatcher2_put_AllowExtendedAdvertisements(watcher2, TRUE);
         __x_ABI_CWindows_CDevices_CBluetooth_CAdvertisement_CIBluetoothLEAdvertisementWatcher2_Release(watcher2);
     }
-    SDL_SetAtomicInt(&gatt.dispatched, 0);
-    __x_ABI_CWindows_CDevices_CBluetooth_CAdvertisement_CIBluetoothLEAdvertisementWatcher_add_Received(gatt.watcher, (void *)&g_received_handler, &gatt.received_token);
-    gatt.watcher_hr = __x_ABI_CWindows_CDevices_CBluetooth_CAdvertisement_CIBluetoothLEAdvertisementWatcher_Start(gatt.watcher);
-    if (SUCCEEDED(gatt.watcher_hr)) {
-        gatt.watcher_started = true;
-        if (SUCCEEDED(__x_ABI_CWindows_CDevices_CBluetooth_CAdvertisement_CIBluetoothLEAdvertisementWatcher_get_Status(gatt.watcher, &status))) {
-            gatt.watcher_status = (int)status;
+    *result = S_OK;
+    return watcher;
+}
+
+// Under gatt.watcher_lock. Releases watchers that were never started
+static void SDL_BLEGATT_ReleaseWatchers(void)
+{
+    int i;
+
+    for (i = 0; i < gatt.nwatchers; ++i) {
+        __x_ABI_CWindows_CDevices_CBluetooth_CAdvertisement_CIBluetoothLEAdvertisementWatcher_Release(gatt.watchers[i]);
+        gatt.watchers[i] = NULL;
+    }
+    gatt.nwatchers = 0;
+}
+
+// Under gatt.watcher_lock. Builds the watchers for the listeners' branches
+// and starts them: one per branch of their union, or one with no filter when
+// a listener takes every advertisement, when the union has more branches than
+// watchers can run, or when a filter could not be made. True when the
+// watchers were created, as the Switch 2 driver counted its watcher as
+// scanning. gatt.watcher_started says whether all of them run: Start moves a
+// watcher to Started, or straight to Aborted when the request fails at once
+// (MicrosoftDocs/winrt-api
+// windows.devices.bluetooth.advertisement/bluetoothleadvertisementwatcher_start_1587696324.md:26),
+// so a set with a watcher Aborted after a Start that succeeded counts as not
+// started, and SDL_BLEGATT_CheckWatcher puts a new set in its place.
+static bool SDL_BLEGATT_StartWatchers(void)
+{
+    BleWatcherStatus status = BluetoothLEAdvertisementWatcherStatus_Started;
+    SDL_BLEFilterBranch branches[SDL_BLEGATT_MAX_WATCHERS];
+    int nbranches = 0;
+    HRESULT hr = S_OK;
+    int i;
+
+    gatt.watcher_started = false;
+    gatt.watcher_status = -1;
+    gatt.watcher_hr = S_OK;
+    gatt.filter_hr = S_OK;
+    gatt.requested_filtered = SDL_BLEGATT_UnionBranches(branches, &nbranches);
+    gatt.nrequested = gatt.requested_filtered ? nbranches : 0;
+    if (gatt.nrequested > 0) {
+        SDL_memcpy(gatt.requested, branches, sizeof(branches[0]) * (size_t)gatt.nrequested);
+    }
+    gatt.filtered = gatt.requested_filtered;
+    SDL_assert(gatt.nwatchers == 0);
+    if (gatt.filtered) {
+        for (i = 0; i < nbranches; ++i) {
+            BleWatcher *watcher = SDL_BLEGATT_CreateWatcher(&branches[i], &hr);
+            if (!watcher) {
+                // Every filtered watcher or none: one unfiltered watcher takes
+                // the set's place, so no controller is missed
+                gatt.filter_hr = hr;
+                gatt.filtered = false;
+                SDL_BLEGATT_ReleaseWatchers();
+                break;
+            }
+            gatt.watchers[gatt.nwatchers++] = watcher;
+        }
+    }
+    if (!gatt.filtered) {
+        BleWatcher *watcher = SDL_BLEGATT_CreateWatcher(NULL, &hr);
+        if (!watcher) {
+            gatt.watcher_hr = hr;
+            return false;
+        }
+        gatt.watchers[gatt.nwatchers++] = watcher;
+    }
+
+    gatt.watcher_started = true;
+    for (i = 0; i < gatt.nwatchers; ++i) {
+        __x_ABI_CWindows_CDevices_CBluetooth_CAdvertisement_CIBluetoothLEAdvertisementWatcher_add_Received(gatt.watchers[i], (void *)&g_received_handler, &gatt.received_tokens[i]);
+        hr = __x_ABI_CWindows_CDevices_CBluetooth_CAdvertisement_CIBluetoothLEAdvertisementWatcher_Start(gatt.watchers[i]);
+        if (FAILED(hr)) {
+            if (gatt.watcher_started) {
+                gatt.watcher_hr = hr;
+            }
+            gatt.watcher_started = false;
+            continue;
+        }
+        if (SUCCEEDED(__x_ABI_CWindows_CDevices_CBluetooth_CAdvertisement_CIBluetoothLEAdvertisementWatcher_get_Status(gatt.watchers[i], &status))) {
             if (status == BluetoothLEAdvertisementWatcherStatus_Aborted) {
+                if (gatt.watcher_started) {
+                    gatt.watcher_status = (int)status;
+                }
                 gatt.watcher_started = false;
+            } else if (gatt.watcher_started) {
+                gatt.watcher_status = (int)status;
             }
         }
     }
@@ -1251,18 +1511,92 @@ static bool SDL_BLEGATT_StartWatcher(void)
 }
 
 // Under gatt.watcher_lock
-static void SDL_BLEGATT_StopWatcher(void)
+static void SDL_BLEGATT_StopWatchers(void)
 {
-    if (gatt.watcher) {
-        __x_ABI_CWindows_CDevices_CBluetooth_CAdvertisement_CIBluetoothLEAdvertisementWatcher_Stop(gatt.watcher);
-        if (gatt.received_token.value) {
-            __x_ABI_CWindows_CDevices_CBluetooth_CAdvertisement_CIBluetoothLEAdvertisementWatcher_remove_Received(gatt.watcher, gatt.received_token);
+    int i;
+
+    for (i = 0; i < gatt.nwatchers; ++i) {
+        __x_ABI_CWindows_CDevices_CBluetooth_CAdvertisement_CIBluetoothLEAdvertisementWatcher_Stop(gatt.watchers[i]);
+        if (gatt.received_tokens[i].value) {
+            __x_ABI_CWindows_CDevices_CBluetooth_CAdvertisement_CIBluetoothLEAdvertisementWatcher_remove_Received(gatt.watchers[i], gatt.received_tokens[i]);
         }
-        __x_ABI_CWindows_CDevices_CBluetooth_CAdvertisement_CIBluetoothLEAdvertisementWatcher_Release(gatt.watcher);
-        gatt.watcher = NULL;
-        gatt.received_token.value = 0;
+        __x_ABI_CWindows_CDevices_CBluetooth_CAdvertisement_CIBluetoothLEAdvertisementWatcher_Release(gatt.watchers[i]);
+        gatt.watchers[i] = NULL;
+        gatt.received_tokens[i].value = 0;
     }
+    gatt.nwatchers = 0;
     gatt.watcher_started = false;
+}
+
+// Under gatt.watcher_lock. Whether the running watchers were built for what
+// the listeners ask for now
+static bool SDL_BLEGATT_WatchersCurrent(void)
+{
+    SDL_BLEFilterBranch branches[SDL_BLEGATT_MAX_WATCHERS];
+    int nbranches = 0;
+    int i;
+    const bool filtered = SDL_BLEGATT_UnionBranches(branches, &nbranches);
+
+    if (filtered != gatt.requested_filtered) {
+        return false;
+    }
+    if (!filtered) {
+        return true;
+    }
+    if (nbranches != gatt.nrequested) {
+        return false;
+    }
+    for (i = 0; i < nbranches; ++i) {
+        if (!SDL_BLEGATT_SameBranch(&branches[i], &gatt.requested[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// What a start of the watchers left, copied under the lock and logged
+// outside it, so an app's log callback runs under no lock of the transport
+typedef struct SDL_BLEGATTStartReport
+{
+    bool running;
+    HRESULT hr;
+    int status;
+    bool filtered;
+    int nwatchers;
+    bool requested_filtered;
+    HRESULT filter_hr;
+} SDL_BLEGATTStartReport;
+
+// Under gatt.watcher_lock
+static void SDL_BLEGATT_GetStartReport(SDL_BLEGATTStartReport *report)
+{
+    report->running = gatt.watcher_started;
+    report->hr = gatt.watcher_hr;
+    report->status = gatt.watcher_status;
+    report->filtered = gatt.filtered;
+    report->nwatchers = gatt.nwatchers;
+    report->requested_filtered = gatt.requested_filtered;
+    report->filter_hr = gatt.filter_hr;
+}
+
+// Outside every lock. The first line is the one the transport logged before
+// the filters (hifihedgehog/SDL#55), the second says which watchers run.
+static void SDL_BLEGATT_LogStart(const SDL_BLEGATTStartReport *report)
+{
+    if (report->running) {
+        SDL_BLEGATT_LOG("BLE: watching advertisements");
+    } else {
+        SDL_BLEGATT_LOG("BLE: the advertisement watcher did not start, hr=0x%08lX, status %d",
+                     (unsigned long)report->hr, report->status);
+    }
+    if (report->filtered) {
+        SDL_BLEGATT_LOG("BLE: %d filtered advertisement watchers", report->nwatchers);
+    } else if (report->requested_filtered) {
+        SDL_BLEGATT_LOG("BLE: an advertisement filter could not be made, hr=0x%08lX, so one watcher runs with no filter",
+                     (unsigned long)report->filter_hr);
+    } else {
+        SDL_BLEGATT_LOG("BLE: one advertisement watcher with no filter");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1328,12 +1662,13 @@ void SDL_BLEGATT_Quit(void)
     }
 
     // The last holder is gone. Every driver removes its listener before it
-    // lets go, so this only stops a watcher left behind.
+    // lets go, so this only stops watchers left behind.
     SDL_LockMutex(gatt.watcher_lock);
     SDL_LockSpinlock(&gatt.listener_lock);
     SDL_zeroa(gatt.listeners);
     SDL_UnlockSpinlock(&gatt.listener_lock);
-    SDL_BLEGATT_StopWatcher();
+    SDL_zeroa(gatt.listener_nbranches);
+    SDL_BLEGATT_StopWatchers();
     SDL_UnlockMutex(gatt.watcher_lock);
 
     SDL_SetAtomicInt(&gatt.quiet, 1);
@@ -1361,13 +1696,13 @@ void SDL_BLEGATT_QuitThread(void)
     }
 }
 
-bool SDL_BLEGATT_AddListener(SDL_BLEGATT_Listener listener, void *userdata)
+bool SDL_BLEGATT_AddListener(SDL_BLEGATT_Listener listener, void *userdata, const SDL_BLEFilterBranch *branches, int nbranches)
 {
+    SDL_BLEGATTStartReport report;
     bool result = false;
     bool started = false;
-    bool running = false;
-    HRESULT hr = S_OK;
-    int status = -1;
+    bool invalid = false;
+    bool updated = false;
     int slot = -1;
     int i;
 
@@ -1377,80 +1712,149 @@ bool SDL_BLEGATT_AddListener(SDL_BLEGATT_Listener listener, void *userdata)
     if (gatt.refcount <= 0) {
         return SDL_SetError("The BLE GATT transport is not initialized");
     }
+    // Branches the transport cannot carry make the listener take every
+    // advertisement, so a wrong branch costs CPU and never a controller
+    if (nbranches < 0 || nbranches > SDL_BLE_MAX_FILTER_BRANCHES || (nbranches > 0 && !branches)) {
+        invalid = true;
+    }
+    for (i = 0; !invalid && i < nbranches; ++i) {
+        if (!SDL_BLEGATT_ValidBranch(&branches[i])) {
+            invalid = true;
+        }
+    }
+    SDL_zero(report);
+
     SDL_LockMutex(gatt.watcher_lock);
-    SDL_LockSpinlock(&gatt.listener_lock);
+    // A listener added again keeps its slot and takes its new branches
     for (i = 0; i < SDL_BLEGATT_MAX_LISTENERS; ++i) {
-        if (!gatt.listeners[i].listener) {
+        if (gatt.listeners[i].listener == listener && gatt.listeners[i].userdata == userdata) {
             slot = i;
-            gatt.listeners[i].listener = listener;
-            gatt.listeners[i].userdata = userdata;
+            updated = true;
             break;
         }
     }
-    SDL_UnlockSpinlock(&gatt.listener_lock);
+    if (slot < 0) {
+        SDL_LockSpinlock(&gatt.listener_lock);
+        for (i = 0; i < SDL_BLEGATT_MAX_LISTENERS; ++i) {
+            if (!gatt.listeners[i].listener) {
+                slot = i;
+                gatt.listeners[i].listener = listener;
+                gatt.listeners[i].userdata = userdata;
+                break;
+            }
+        }
+        SDL_UnlockSpinlock(&gatt.listener_lock);
+    }
+    if (slot >= 0) {
+        gatt.listener_nbranches[slot] = invalid ? 0 : nbranches;
+        if (!invalid && nbranches > 0) {
+            SDL_memcpy(gatt.listener_branches[slot], branches, sizeof(branches[0]) * (size_t)nbranches);
+        }
+    }
     if (slot < 0) {
         SDL_SetError("Too many BLE advertisement listeners");
-    } else if (gatt.watcher) {
+    } else if (gatt.nwatchers > 0) {
+        // Watchers run for the other listeners, or for this one's old
+        // branches. A new union takes a new set.
         result = true;
-    } else if (SDL_BLEGATT_StartWatcher()) {
-        // A watcher whose Start failed still counts, and
-        // SDL_BLEGATT_CheckWatcher starts a new one later
-        result = true;
-        started = true;
-        running = gatt.watcher_started;
-        hr = gatt.watcher_hr;
-        status = gatt.watcher_status;
-        gatt.watcher_failing = !running;
+        if (!SDL_BLEGATT_WatchersCurrent()) {
+            SDL_BLEGATT_StopWatchers();
+            if (SDL_BLEGATT_StartWatchers()) {
+                started = true;
+                SDL_BLEGATT_GetStartReport(&report);
+                gatt.watcher_failing = !report.running;
+            }
+            // A set that could not be created is retried by
+            // SDL_BLEGATT_CheckWatcher, as after a failed restart
+        }
     } else {
-        // No watcher runs, so no callback can have copied the slot
-        SDL_LockSpinlock(&gatt.listener_lock);
-        gatt.listeners[slot].listener = NULL;
-        gatt.listeners[slot].userdata = NULL;
-        SDL_UnlockSpinlock(&gatt.listener_lock);
-        SDL_SetError("Could not create the BLE advertisement watcher");
+        bool first = true;
+        for (i = 0; i < SDL_BLEGATT_MAX_LISTENERS; ++i) {
+            if (i != slot && gatt.listeners[i].listener) {
+                first = false;
+            }
+        }
+        if (first) {
+            SDL_SetAtomicInt(&gatt.dispatched, 0);
+        }
+        if (SDL_BLEGATT_StartWatchers()) {
+            // A set whose Start failed still counts, and
+            // SDL_BLEGATT_CheckWatcher starts a new one later
+            result = true;
+            started = true;
+            SDL_BLEGATT_GetStartReport(&report);
+            gatt.watcher_failing = !report.running;
+        } else if (updated) {
+            // The listener stays, and SDL_BLEGATT_CheckWatcher retries
+            result = true;
+        } else {
+            // No watcher runs, so no callback can have copied the slot
+            SDL_LockSpinlock(&gatt.listener_lock);
+            gatt.listeners[slot].listener = NULL;
+            gatt.listeners[slot].userdata = NULL;
+            SDL_UnlockSpinlock(&gatt.listener_lock);
+            gatt.listener_nbranches[slot] = 0;
+            SDL_SetError("Could not create the BLE advertisement watcher");
+        }
     }
     SDL_UnlockMutex(gatt.watcher_lock);
     // Logged outside the lock, so an app's log callback runs under no lock
     // of the transport
-    if (started && running) {
-        SDL_BLEGATT_LOG("BLE: watching advertisements");
-    } else if (started) {
-        SDL_BLEGATT_LOG("BLE: the advertisement watcher did not start, hr=0x%08lX, status %d",
-                     (unsigned long)hr, status);
+    if (invalid) {
+        SDL_BLEGATT_LOG("BLE: %d advertisement filter branches the transport cannot carry, so the listener takes every advertisement",
+                     nbranches);
+    }
+    if (started) {
+        SDL_BLEGATT_LogStart(&report);
     }
     return result;
 }
 
 void SDL_BLEGATT_RemoveListener(SDL_BLEGATT_Listener listener, void *userdata)
 {
+    SDL_BLEGATTStartReport report;
     bool removed = false;
     bool stopped = false;
+    bool started = false;
     int remaining = 0;
     int i;
 
     if (gatt.refcount <= 0) {
         return;
     }
+    SDL_zero(report);
     SDL_LockMutex(gatt.watcher_lock);
     SDL_LockSpinlock(&gatt.listener_lock);
     for (i = 0; i < SDL_BLEGATT_MAX_LISTENERS; ++i) {
         if (!removed && gatt.listeners[i].listener == listener && gatt.listeners[i].userdata == userdata) {
             gatt.listeners[i].listener = NULL;
             gatt.listeners[i].userdata = NULL;
+            gatt.listener_nbranches[i] = 0;
             removed = true;
         } else if (gatt.listeners[i].listener) {
             ++remaining;
         }
     }
     SDL_UnlockSpinlock(&gatt.listener_lock);
-    if (removed && remaining == 0 && gatt.watcher) {
-        SDL_BLEGATT_StopWatcher();
+    if (removed && remaining == 0 && gatt.nwatchers > 0) {
+        SDL_BLEGATT_StopWatchers();
         stopped = true;
+    } else if (removed && remaining > 0 && gatt.nwatchers > 0 && !SDL_BLEGATT_WatchersCurrent()) {
+        // The listeners left ask for fewer packets
+        SDL_BLEGATT_StopWatchers();
+        if (SDL_BLEGATT_StartWatchers()) {
+            started = true;
+            SDL_BLEGATT_GetStartReport(&report);
+            gatt.watcher_failing = !report.running;
+        }
     }
     SDL_UnlockMutex(gatt.watcher_lock);
     if (stopped) {
         SDL_BLEGATT_LOG("BLE: stopped watching after %d advertisements",
                      SDL_GetAtomicInt(&gatt.dispatched));
+    }
+    if (started) {
+        SDL_BLEGATT_LogStart(&report);
     }
 }
 
@@ -1458,21 +1862,23 @@ void SDL_BLEGATT_RemoveListener(SDL_BLEGATT_Listener listener, void *userdata)
 // only its Stopped event reports that (MicrosoftDocs/winrt-api
 // windows.devices.bluetooth.advertisement/bluetoothleadvertisementwatcherstatus.md:17-30
 // and bluetoothleadvertisementwatcher_stopped.md:13-14). Polling the status
-// needs no delegate. Nothing here stops a watcher that still runs.
+// needs no delegate. Nothing here stops a set whose watchers all run, and one
+// watcher that stopped takes a new set, since the radio that stopped it
+// stopped the others too.
 bool SDL_BLEGATT_CheckWatcher(void)
 {
     BleWatcherStatus status = BluetoothLEAdvertisementWatcherStatus_Created;
+    SDL_BLEGATTStartReport report;
     bool listening = false;
     bool had_status = false;
     bool restarted = false;
     bool failed = false;
-    HRESULT hr = S_OK;
-    int new_status = -1;
     int i;
 
     if (gatt.refcount <= 0) {
         return false;
     }
+    SDL_zero(report);
     SDL_LockMutex(gatt.watcher_lock);
     SDL_LockSpinlock(&gatt.listener_lock);
     for (i = 0; i < SDL_BLEGATT_MAX_LISTENERS; ++i) {
@@ -1482,35 +1888,40 @@ bool SDL_BLEGATT_CheckWatcher(void)
     }
     SDL_UnlockSpinlock(&gatt.listener_lock);
     if (listening) {
-        bool stale = !gatt.watcher || !gatt.watcher_started;
+        bool stale = (gatt.nwatchers == 0) || !gatt.watcher_started;
 
-        if (!stale && SUCCEEDED(__x_ABI_CWindows_CDevices_CBluetooth_CAdvertisement_CIBluetoothLEAdvertisementWatcher_get_Status(gatt.watcher, &status))) {
-            had_status = true;
-            stale = (status == BluetoothLEAdvertisementWatcherStatus_Aborted || status == BluetoothLEAdvertisementWatcherStatus_Stopped);
+        for (i = 0; !stale && i < gatt.nwatchers; ++i) {
+            BleWatcherStatus watcher_status = BluetoothLEAdvertisementWatcherStatus_Created;
+            if (SUCCEEDED(__x_ABI_CWindows_CDevices_CBluetooth_CAdvertisement_CIBluetoothLEAdvertisementWatcher_get_Status(gatt.watchers[i], &watcher_status))) {
+                if (watcher_status == BluetoothLEAdvertisementWatcherStatus_Aborted || watcher_status == BluetoothLEAdvertisementWatcherStatus_Stopped) {
+                    stale = true;
+                    had_status = true;
+                    status = watcher_status;
+                }
+            }
         }
         if (stale) {
-            SDL_BLEGATT_StopWatcher();
-            if (SDL_BLEGATT_StartWatcher() && gatt.watcher_started) {
+            SDL_BLEGATT_StopWatchers();
+            if (SDL_BLEGATT_StartWatchers() && gatt.watcher_started) {
                 restarted = true;
                 gatt.watcher_failing = false;
             } else if (!gatt.watcher_failing) {
                 failed = true;
                 gatt.watcher_failing = true;
             }
-            hr = gatt.watcher_hr;
-            new_status = gatt.watcher_status;
+            SDL_BLEGATT_GetStartReport(&report);
         }
     }
     SDL_UnlockMutex(gatt.watcher_lock);
-    // One line for each change, outside the lock. A watcher that keeps
-    // failing to start is retried without a line each time.
+    // One line for each change, outside the lock. A set that keeps failing
+    // to start is retried without a line each time.
     if (restarted && had_status) {
         SDL_BLEGATT_LOG("BLE: the advertisement watcher had stopped with status %d, started a new one", (int)status);
     } else if (restarted) {
         SDL_BLEGATT_LOG("BLE: the advertisement watcher started");
     } else if (failed) {
         SDL_BLEGATT_LOG("BLE: the advertisement watcher stopped, and a new one did not start, hr=0x%08lX, status %d",
-                     (unsigned long)hr, new_status);
+                     (unsigned long)report.hr, report.status);
     }
     return restarted;
 }

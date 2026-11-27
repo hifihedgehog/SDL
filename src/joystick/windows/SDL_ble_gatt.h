@@ -48,21 +48,37 @@
 extern bool SDL_BLEGATT_Init(void);
 extern void SDL_BLEGATT_Quit(void);
 
-/* The advertisement watcher, active scanning with extended advertisements
-   allowed. It runs while any listener is added. A listener runs on a WinRT
+/* The advertisement watchers, active scanning with extended advertisements
+   allowed. They run while any listener is added. A listener runs on a WinRT
    thread-pool thread with the parsed event and must return at once. The
    listeners run one after another on that thread, so one that waits delays
    the next. After SDL_BLEGATT_RemoveListener returns, a call already running
-   can still finish, so a listener checks its own driver's state. */
+   can still finish, so a listener checks its own driver's state.
+
+   A listener brings the filter branches of the packets it keeps
+   (hifihedgehog/SDL#55). Windows combines the conditions inside one
+   advertisement filter with AND, so the transport runs one filtered watcher
+   per branch of the union of every listener's branches, and Windows hands
+   the process only the packets one of them passes. A listener with no
+   branches takes every advertisement, and then one watcher runs with no
+   filter, as do more branches than SDL_BLE_MAX_FILTER_BRANCHES in the union,
+   a branch the transport cannot carry, and a filter that cannot be made. A
+   packet two branches pass reaches the listeners once for each. Each
+   listener still decides what it keeps.
+
+   A listener added again with the same userdata keeps its place and takes
+   its new branches, and the watchers are built again when the union
+   changes. A driver does that when the families it looks for change. */
 typedef void (*SDL_BLEGATT_Listener)(const SDL_BLEAdvertisement *advertisement, void *userdata);
-extern bool SDL_BLEGATT_AddListener(SDL_BLEGATT_Listener listener, void *userdata);
+extern bool SDL_BLEGATT_AddListener(SDL_BLEGATT_Listener listener, void *userdata, const SDL_BLEFilterBranch *branches,
+                                    int nbranches);
 extern void SDL_BLEGATT_RemoveListener(SDL_BLEGATT_Listener listener, void *userdata);
 
 /* A watcher that aborts, as when the radio goes off, or one whose start
    failed or left it Aborted, never runs again by itself. While any listener
-   is added, this reads the watcher's status and puts a new watcher in place
-   of one that is Aborted or Stopped or never started. It logs each change
-   of state and returns true when a new watcher started. */
+   is added, this reads the status of every watcher and puts a new set of
+   watchers in place when one is Aborted or Stopped or never started. It logs
+   each change of state and returns true when a new set started. */
 extern bool SDL_BLEGATT_CheckWatcher(void);
 
 /* One connection to one device, used by one thread at a time */

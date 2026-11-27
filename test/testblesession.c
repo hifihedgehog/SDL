@@ -974,6 +974,474 @@ static void TestMatcherEdges(void)
     CHECK(SDL_BLE_Match(unknown, 1, NULL, &ad, NULL) == -1);
 }
 
+/* Advertisement filter branches (hifihedgehog/SDL#55): every packet the
+   matcher keeps passes one branch at least, so the filtered watchers lose
+   nothing the driver would keep. */
+
+#define AD_COMPLETE_NAME  0x09
+#define AD_SHORTENED_NAME 0x08
+#define AD_MANUFACTURER   0xFF
+
+static bool AnyBranch(const SDL_BLEFilterBranch *branches, int count, const SDL_BLEAdvertisement *ad)
+{
+    int i;
+
+    for (i = 0; i < count; ++i) {
+        if (SDL_BLE_FilterBranchMatches(&branches[i], ad)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool HasBranch(const SDL_BLEFilterBranch *branches, int count, const SDL_BLEFilterBranch *wanted)
+{
+    int i;
+
+    for (i = 0; i < count; ++i) {
+        if (memcmp(&branches[i], wanted, sizeof(*wanted)) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static SDL_BLEFilterBranch Pattern(uint8_t ad_type, uint8_t offset, const char *hex)
+{
+    SDL_BLEFilterBranch branch;
+
+    memset(&branch, 0, sizeof(branch));
+    branch.kind = SDL_BLE_FILTER_BYTES;
+    branch.ad_type = ad_type;
+    branch.offset = offset;
+    branch.length = (uint8_t)BH_Hex(hex, branch.bytes, sizeof(branch.bytes));
+    return branch;
+}
+
+static SDL_BLEFilterBranch NamePattern(uint8_t ad_type, const char *name)
+{
+    SDL_BLEFilterBranch branch;
+
+    memset(&branch, 0, sizeof(branch));
+    branch.kind = SDL_BLE_FILTER_BYTES;
+    branch.ad_type = ad_type;
+    branch.length = (uint8_t)strlen(name);
+    memcpy(branch.bytes, name, branch.length);
+    return branch;
+}
+
+static SDL_BLEFilterBranch ServiceBranch(const SDL_BLEUUID *uuid)
+{
+    SDL_BLEFilterBranch branch;
+
+    memset(&branch, 0, sizeof(branch));
+    branch.kind = SDL_BLE_FILTER_SERVICE;
+    branch.service = *uuid;
+    return branch;
+}
+
+/* An advertisement that carries what one key reads and nothing else. For a
+   manufacturer key, type picks the type byte. */
+static SDL_BLEAdvertisement KeyAd(const SDL_BLEMatchKey *key, int type)
+{
+    SDL_BLEAdvertisement ad = Ad(0xC0FFEE000055, SDL_BLE_AD_ADVERTISEMENT);
+
+    switch (key->kind) {
+    case SDL_BLE_KEY_NAME_EQUALS:
+    case SDL_BLE_KEY_NAME_PREFIX:
+    case SDL_BLE_KEY_NAME_CONTAINS:
+        AdName(&ad, key->name);
+        break;
+    case SDL_BLE_KEY_SERVICE:
+        ad.services[ad.nservices++] = key->uuid;
+        break;
+    case SDL_BLE_KEY_MANUFACTURER:
+        ad.manufacturer[0].company = key->company;
+        if (key->ntypes > 0) {
+            ad.manufacturer[0].data[0] = key->types[type];
+            ad.manufacturer[0].data[1] = 0x5A;
+            ad.manufacturer[0].length = 2;
+        }
+        ad.nmanufacturer = 1;
+        break;
+    default:
+        break;
+    }
+    return ad;
+}
+
+/* The branches one key gives, as design step 4 of the ticket counts them */
+static int KeyBranchCount(const SDL_BLEMatchKey *key)
+{
+    if (key->corroborating) {
+        return 0;
+    }
+    switch (key->kind) {
+    case SDL_BLE_KEY_NAME_EQUALS:
+    case SDL_BLE_KEY_NAME_PREFIX:
+    case SDL_BLE_KEY_NAME_CONTAINS:
+        return key->name ? 2 : 0;
+    case SDL_BLE_KEY_SERVICE:
+        return 1;
+    case SDL_BLE_KEY_MANUFACTURER:
+        return (key->ntypes > 0) ? key->ntypes : 1;
+    default:
+        return 0;
+    }
+}
+
+static void PrintBranch(int index, const SDL_BLEFilterBranch *branch)
+{
+    char text[64];
+    int i, n = 0;
+
+    if (branch->kind == SDL_BLE_FILTER_SERVICE) {
+        FormatUUID(&branch->service, text);
+        printf("  branch %d: service %s\n", index, text);
+        return;
+    }
+    for (i = 0; i < branch->length && n + 3 < (int)sizeof(text); ++i) {
+        n += snprintf(&text[n], sizeof(text) - (size_t)n, "%02x ", branch->bytes[i]);
+    }
+    if (n > 0) {
+        text[n - 1] = '\0';
+    } else {
+        text[0] = '\0';
+    }
+    printf("  branch %d: type 0x%02x offset %d bytes %s\n", index, branch->ad_type, branch->offset, text);
+}
+
+static void TestFilterBranches(void)
+{
+    SDL_BLEFilterBranch all[SDL_BLE_MAX_FILTER_BRANCHES];
+    SDL_BLEFilterBranch some[SDL_BLE_MAX_FILTER_BRANCHES];
+    SDL_BLEFilterBranch branch;
+    bool enabled[SDL_BLE_FAMILY_COUNT];
+    const SDL_BLEFamily *nameless[1] = { &nameless_family };
+    const SDL_BLEFamily *untyped[1] = { &untyped_family };
+    const SDL_BLEFamily *unknown[1] = { &unknown_key_family };
+    const SDL_BLEFamily *twice[2] = { &SDL_BLEPokeballFamily, &SDL_BLEPokeballFamily };
+    const SDL_BLEFamily *probe[1];
+    SDL_BLEFamily family;
+    SDL_BLEAdvertisement ad, *heap;
+    int count, expected = 0, f, g, k, t, i;
+
+    /* Every family on: the ticket's 18 branches, 19 watchers with the
+       Switch 2 driver's own branch */
+    count = SDL_BLE_BuildFilterBranches(SDL_BLE_Families, SDL_BLE_FAMILY_COUNT, NULL, all, COUNT(all));
+    for (f = 0; f < SDL_BLE_FAMILY_COUNT; ++f) {
+        for (k = 0; k < SDL_BLE_Families[f]->nkeys; ++k) {
+            expected += KeyBranchCount(&SDL_BLE_Families[f]->keys[k]);
+        }
+    }
+    CHECK(count == 18);
+    CHECK(count == expected);
+    for (i = 0; i < count; ++i) {
+        PrintBranch(i, &all[i]);
+        CHECK(all[i].offset == 0);
+        CHECK(all[i].kind == SDL_BLE_FILTER_SERVICE || (all[i].length > 0 && all[i].length <= SDL_BLE_FILTER_PATTERN_MAX));
+        for (k = 0; k < i; ++k) {
+            BH_CHECK(memcmp(&all[k], &all[i], sizeof(all[i])) != 0, "branches %d and %d are the same", k, i);
+        }
+    }
+    /* Everything enabled is the same as no list */
+    for (f = 0; f < SDL_BLE_FAMILY_COUNT; ++f) {
+        enabled[f] = true;
+    }
+    CHECK(SDL_BLE_BuildFilterBranches(SDL_BLE_Families, SDL_BLE_FAMILY_COUNT, enabled, some, COUNT(some)) == count);
+    CHECK(memcmp(some, all, sizeof(all[0]) * (size_t)count) == 0);
+
+    /* Every deciding key of every family: an advertisement the matcher keeps
+       for that family passes a branch, and so does each type byte of a
+       manufacturer key and a longer name for a prefix key */
+    for (f = 0; f < SDL_BLE_FAMILY_COUNT; ++f) {
+        const SDL_BLEFamily *table = SDL_BLE_Families[f];
+
+        for (k = 0; k < table->nkeys; ++k) {
+            const SDL_BLEMatchKey *key = &table->keys[k];
+            const int types = (key->kind == SDL_BLE_KEY_MANUFACTURER && key->ntypes > 0) ? key->ntypes : 1;
+
+            if (key->corroborating) {
+                continue;
+            }
+            for (t = 0; t < types; ++t) {
+                ad = KeyAd(key, t);
+                BH_CHECK(Match(&ad, NULL) == f, "%s key %d type %d: the matcher keeps it", table->name, k, t);
+                BH_CHECK(AnyBranch(all, count, &ad), "%s key %d type %d: no branch passes it", table->name, k, t);
+            }
+            if (key->kind == SDL_BLE_KEY_NAME_PREFIX) {
+                char longer[SDL_BLE_AD_NAME_LENGTH];
+
+                snprintf(longer, sizeof(longer), "%s-X1", key->name);
+                ad = Ad(0xC0FFEE000055, SDL_BLE_AD_SCAN_RESPONSE);
+                AdName(&ad, longer);
+                BH_CHECK(Match(&ad, NULL) == f && AnyBranch(all, count, &ad), "%s: %s", table->name, longer);
+            }
+            if (key->kind == SDL_BLE_KEY_NAME_EQUALS || key->kind == SDL_BLE_KEY_NAME_PREFIX ||
+                key->kind == SDL_BLE_KEY_NAME_CONTAINS) {
+                /* Each name key gives the complete and the shortened name */
+                branch = NamePattern(AD_COMPLETE_NAME, key->name);
+                BH_CHECK(HasBranch(all, count, &branch), "%s: 0x09 %s", table->name, key->name);
+                branch = NamePattern(AD_SHORTENED_NAME, key->name);
+                BH_CHECK(HasBranch(all, count, &branch), "%s: 0x08 %s", table->name, key->name);
+            }
+        }
+    }
+
+    /* A family alone gives its own branches, and a disabled family adds
+       none: with every other family on, none of its branches is there */
+    expected = 0;
+    for (f = 0; f < SDL_BLE_FAMILY_COUNT; ++f) {
+        SDL_BLEFilterBranch alone[SDL_BLE_MAX_FILTER_BRANCHES];
+        int nalone, nothers, own = 0;
+
+        for (g = 0; g < SDL_BLE_FAMILY_COUNT; ++g) {
+            enabled[g] = (g == f);
+        }
+        nalone = SDL_BLE_BuildFilterBranches(SDL_BLE_Families, SDL_BLE_FAMILY_COUNT, enabled, alone, COUNT(alone));
+        for (k = 0; k < SDL_BLE_Families[f]->nkeys; ++k) {
+            own += KeyBranchCount(&SDL_BLE_Families[f]->keys[k]);
+        }
+        BH_CHECK(nalone == own, "%s alone gives %d branches, not %d", SDL_BLE_Families[f]->name, nalone, own);
+        expected += nalone;
+        for (g = 0; g < SDL_BLE_FAMILY_COUNT; ++g) {
+            enabled[g] = (g != f);
+        }
+        nothers = SDL_BLE_BuildFilterBranches(SDL_BLE_Families, SDL_BLE_FAMILY_COUNT, enabled, some, COUNT(some));
+        BH_CHECK(nothers == count - nalone, "without %s: %d branches", SDL_BLE_Families[f]->name, nothers);
+        for (i = 0; i < nalone; ++i) {
+            BH_CHECK(!HasBranch(some, nothers, &alone[i]), "%s is off and its branch %d is there", SDL_BLE_Families[f]->name, i);
+        }
+    }
+    CHECK(expected == count);
+    for (f = 0; f < SDL_BLE_FAMILY_COUNT; ++f) {
+        enabled[f] = false;
+    }
+    CHECK(SDL_BLE_BuildFilterBranches(SDL_BLE_Families, SDL_BLE_FAMILY_COUNT, enabled, some, 0) == 0);
+    CHECK(SDL_BLE_BuildFilterBranches(NULL, 0, NULL, NULL, 0) == 0);
+
+    /* A corroborating key adds no branch, and a packet that carries only
+       what such a key reads passes none */
+    for (f = 0; f < SDL_BLE_FAMILY_COUNT; ++f) {
+        const SDL_BLEFamily *table = SDL_BLE_Families[f];
+
+        for (k = 0; k < table->nkeys; ++k) {
+            const SDL_BLEMatchKey *key = &table->keys[k];
+
+            if (!key->corroborating) {
+                continue;
+            }
+            ad = KeyAd(key, 0);
+            BH_CHECK(Match(&ad, NULL) == -1, "%s corroborating key %d decides", table->name, k);
+            BH_CHECK(!AnyBranch(all, count, &ad), "%s corroborating key %d passes a branch", table->name, k);
+            if (key->kind == SDL_BLE_KEY_SERVICE) {
+                branch = ServiceBranch(&key->uuid);
+                BH_CHECK(!HasBranch(all, count, &branch), "%s corroborating service %d has a branch", table->name, k);
+            }
+        }
+    }
+
+    /* Too small a max, and the arguments */
+    CHECK(SDL_BLE_BuildFilterBranches(SDL_BLE_Families, SDL_BLE_FAMILY_COUNT, NULL, some, count - 1) == -1);
+    CHECK(SDL_BLE_BuildFilterBranches(SDL_BLE_Families, SDL_BLE_FAMILY_COUNT, NULL, some, 0) == -1);
+    CHECK(SDL_BLE_BuildFilterBranches(SDL_BLE_Families, SDL_BLE_FAMILY_COUNT, NULL, some, count) == count);
+    CHECK(SDL_BLE_BuildFilterBranches(SDL_BLE_Families, SDL_BLE_FAMILY_COUNT, NULL, NULL, 4) == -1);
+    CHECK(SDL_BLE_BuildFilterBranches(NULL, 1, NULL, some, COUNT(some)) == -1);
+    CHECK(SDL_BLE_BuildFilterBranches(SDL_BLE_Families, SDL_BLE_FAMILY_COUNT, NULL, some, -1) == -1);
+
+    /* The same family twice gives its branches once */
+    CHECK(SDL_BLE_BuildFilterBranches(twice, 2, NULL, some, COUNT(some)) == 2);
+
+    /* A key without a name or of an unknown kind needs no branch. A key
+       without types gives the company alone. */
+    CHECK(SDL_BLE_BuildFilterBranches(nameless, 1, NULL, some, COUNT(some)) == 0);
+    CHECK(SDL_BLE_BuildFilterBranches(unknown, 1, NULL, some, COUNT(some)) == 0);
+    CHECK(SDL_BLE_BuildFilterBranches(untyped, 1, NULL, some, COUNT(some)) == 1);
+    branch = Pattern(AD_MANUFACTURER, 0, "3412");
+    CHECK(HasBranch(some, 1, &branch));
+    ad = Ad(0xC0FFEE000055, SDL_BLE_AD_ADVERTISEMENT);
+    AdMaker(&ad, 0x1234, "5A");
+    ad.manufacturer[0].length = 0;
+    CHECK(SDL_BLE_Match(untyped, 1, NULL, &ad, NULL) == 0 && SDL_BLE_FilterBranchMatches(&some[0], &ad));
+
+    /* A name of 29 bytes fits a pattern. One of 30 bytes, or an empty name,
+       cannot be filtered, and the builder says so. */
+    memset(&family, 0, sizeof(family));
+    family.name = "Probe";
+    family.nkeys = 1;
+    family.keys[0].kind = SDL_BLE_KEY_NAME_PREFIX;
+    family.keys[0].name = "ABCDEFGHIJKLMNOPQRSTUVWXYZ012";
+    probe[0] = &family;
+    CHECK(SDL_BLE_BuildFilterBranches(probe, 1, NULL, some, COUNT(some)) == 2);
+    family.keys[0].name = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123";
+    CHECK(SDL_BLE_BuildFilterBranches(probe, 1, NULL, some, COUNT(some)) == -1);
+    family.keys[0].name = "";
+    CHECK(SDL_BLE_BuildFilterBranches(probe, 1, NULL, some, COUNT(some)) == -1);
+    family.keys[0].corroborating = true;
+    CHECK(SDL_BLE_BuildFilterBranches(probe, 1, NULL, some, COUNT(some)) == 0);
+
+    /* The branch matcher rejects a wrong company, the company in the wrong
+       byte order, a wrong type byte and a type byte that is not there */
+    branch = Pattern(AD_MANUFACTURER, 0, "4a0902");
+    CHECK(HasBranch(all, count, &branch));
+    ad = Ad(0xC0FFEE000055, SDL_BLE_AD_ADVERTISEMENT);
+    AdMaker(&ad, 0x094A, "02");
+    CHECK(SDL_BLE_FilterBranchMatches(&branch, &ad));
+    ad.manufacturer[0].company = 0x094B;
+    CHECK(!SDL_BLE_FilterBranchMatches(&branch, &ad) && !AnyBranch(all, count, &ad));
+    ad.manufacturer[0].company = 0x4A09;
+    CHECK(!SDL_BLE_FilterBranchMatches(&branch, &ad) && !AnyBranch(all, count, &ad));
+    ad = Ad(0xC0FFEE000055, SDL_BLE_AD_ADVERTISEMENT);
+    AdMaker(&ad, 0x094A, "05");
+    CHECK(Match(&ad, NULL) == -1 && !AnyBranch(all, count, &ad));
+    ad.manufacturer[0].length = 0;
+    CHECK(!AnyBranch(all, count, &ad));
+
+    /* An entry past the first is read, as Windows reads every section */
+    ad = Ad(0xC0FFEE000055, SDL_BLE_AD_ADVERTISEMENT);
+    AdMaker(&ad, 0x004C, "1005");
+    AdMaker(&ad, 0x094A, "09");
+    CHECK(Match(&ad, NULL) == SDL_BLE_FAMILY_ZWIFT && AnyBranch(all, count, &ad));
+
+    /* An offset counts from the first byte of the section's data, the
+       company's low byte */
+    ad = Ad(0xC0FFEE000055, SDL_BLE_AD_ADVERTISEMENT);
+    AdMaker(&ad, 0x094A, "0203");
+    branch = Pattern(AD_MANUFACTURER, 2, "02");
+    CHECK(SDL_BLE_FilterBranchMatches(&branch, &ad));
+    branch = Pattern(AD_MANUFACTURER, 3, "03");
+    CHECK(SDL_BLE_FilterBranchMatches(&branch, &ad));
+    branch = Pattern(AD_MANUFACTURER, 3, "02");
+    CHECK(!SDL_BLE_FilterBranchMatches(&branch, &ad));
+    branch = Pattern(AD_MANUFACTURER, 3, "0300");
+    CHECK(!SDL_BLE_FilterBranchMatches(&branch, &ad));
+
+    /* A pattern at the wrong section type passes nothing */
+    ad = Ad(0xC0FFEE000055, SDL_BLE_AD_ADVERTISEMENT);
+    AdName(&ad, "Pokemon PBP");
+    AdMaker(&ad, 0x094A, "02");
+    branch = NamePattern(AD_MANUFACTURER, "Pokemon PBP");
+    CHECK(!SDL_BLE_FilterBranchMatches(&branch, &ad));
+    branch = Pattern(AD_COMPLETE_NAME, 0, "4a0902");
+    CHECK(!SDL_BLE_FilterBranchMatches(&branch, &ad));
+    branch = NamePattern(0x16, "Pokemon PBP");
+    CHECK(!SDL_BLE_FilterBranchMatches(&branch, &ad));
+    branch = NamePattern(AD_COMPLETE_NAME, "Pokemon PBP");
+    CHECK(SDL_BLE_FilterBranchMatches(&branch, &ad));
+
+    /* A name that only contains the key: the matcher keeps it, and no name
+       branch passes it, since a pattern at offset 0 is a prefix match. The
+       guitar's 1523 service branch still finds a guitar that sends it. */
+    ad = Ad(0xC0FFEE000055, SDL_BLE_AD_ADVERTISEMENT);
+    AdName(&ad, "XBle Guitar 2");
+    CHECK(Match(&ad, NULL) == SDL_BLE_FAMILY_GHLIOS);
+    CHECK(!AnyBranch(all, count, &ad));
+    AdService(&ad, "00001523-0000-1000-8000-00805f9b34fb");
+    CHECK(AnyBranch(all, count, &ad));
+    ad = Ad(0xC0FFEE000055, SDL_BLE_AD_SCAN_RESPONSE);
+    AdName(&ad, "Ble Guitar");
+    CHECK(Match(&ad, NULL) == SDL_BLE_FAMILY_GHLIOS && AnyBranch(all, count, &ad));
+
+    /* An equal key's pattern also passes a longer name, which the matcher
+       drops, so a filter only removes traffic */
+    ad = Ad(0xC0FFEE000055, SDL_BLE_AD_ADVERTISEMENT);
+    AdName(&ad, "Pokemon PBP2");
+    CHECK(Match(&ad, NULL) == -1 && AnyBranch(all, count, &ad));
+    ad = Ad(0xC0FFEE000055, SDL_BLE_AD_ADVERTISEMENT);
+    AdName(&ad, "Pokemon PB");
+    CHECK(!AnyBranch(all, count, &ad));
+    ad = Ad(0xC0FFEE000055, SDL_BLE_AD_ADVERTISEMENT);
+    AdName(&ad, "pokemon pbp");
+    CHECK(Match(&ad, NULL) == -1 && !AnyBranch(all, count, &ad));
+
+    /* A packet with nothing a family reads passes no branch */
+    ad = Ad(0xC0FFEE000055, SDL_BLE_AD_ADVERTISEMENT);
+    CHECK(!AnyBranch(all, count, &ad));
+    AdName(&ad, "Phone");
+    AdService(&ad, "0000180f-0000-1000-8000-00805f9b34fb");
+    AdMaker(&ad, 0x004C, "0215");
+    AdMaker(&ad, 0x0006, "0109");
+    CHECK(Match(&ad, NULL) == -1 && !AnyBranch(all, count, &ad));
+
+    /* Service branches, and the byte patterns of design step 9 that would
+       stand in for them: a 16-bit UUID low byte first in type 0x03 or 0x02,
+       a 128-bit UUID in little-endian order in type 0x07 or 0x06 */
+    ad = Ad(0xC0FFEE000055, SDL_BLE_AD_ADVERTISEMENT);
+    AdService(&ad, "0000180f-0000-1000-8000-00805f9b34fb");
+    AdService(&ad, "00001523-0000-1000-8000-00805f9b34fb");
+    AdService(&ad, "d5060001-a904-deb9-4748-2c7f4a124842");
+    CHECK(Match(&ad, NULL) == SDL_BLE_FAMILY_GHLIOS && AnyBranch(all, count, &ad));
+    branch = Pattern(0x03, 0, "0f182315");
+    CHECK(SDL_BLE_FilterBranchMatches(&branch, &ad));
+    branch = Pattern(0x02, 2, "2315");
+    CHECK(SDL_BLE_FilterBranchMatches(&branch, &ad));
+    branch = Pattern(0x03, 0, "1523");
+    CHECK(!SDL_BLE_FilterBranchMatches(&branch, &ad));
+    branch = Pattern(0x07, 0, "4248124a7f2c4847b9de04a9010006d5");
+    CHECK(SDL_BLE_FilterBranchMatches(&branch, &ad));
+    branch = Pattern(0x06, 0, "4248124a7f2c4847b9de04a9010006d5");
+    CHECK(SDL_BLE_FilterBranchMatches(&branch, &ad));
+    branch = Pattern(0x07, 0, "d5060001a904deb947482c7f4a124842");
+    CHECK(!SDL_BLE_FilterBranchMatches(&branch, &ad));
+    branch = ServiceBranch(&ad.services[2]);
+    CHECK(SDL_BLE_FilterBranchMatches(&branch, &ad));
+    ad.nservices = 1;
+    CHECK(!SDL_BLE_FilterBranchMatches(&branch, &ad) && !AnyBranch(all, count, &ad));
+
+    /* Branches that are not valid pass nothing */
+    ad = Ad(0xC0FFEE000055, SDL_BLE_AD_ADVERTISEMENT);
+    AdName(&ad, "Pokemon PBP");
+    branch = NamePattern(AD_COMPLETE_NAME, "Pokemon PBP");
+    branch.length = 0;
+    CHECK(!SDL_BLE_FilterBranchMatches(&branch, &ad));
+    branch.length = SDL_BLE_FILTER_PATTERN_MAX + 1;
+    CHECK(!SDL_BLE_FilterBranchMatches(&branch, &ad));
+    branch = NamePattern(AD_COMPLETE_NAME, "Pokemon PBP");
+    branch.kind = 7;
+    CHECK(!SDL_BLE_FilterBranchMatches(&branch, &ad));
+    branch = NamePattern(AD_COMPLETE_NAME, "Pokemon PBP");
+    CHECK(!SDL_BLE_FilterBranchMatches(NULL, &ad) && !SDL_BLE_FilterBranchMatches(&branch, NULL));
+    ad.has_name = false;
+    CHECK(!SDL_BLE_FilterBranchMatches(&branch, &ad));
+
+    /* A name that fills the buffer without a terminator is read whole, and
+       counts past the arrays are not followed. The record sits on the heap,
+       so AddressSanitizer sees a read past it. */
+    heap = (SDL_BLEAdvertisement *)malloc(sizeof(*heap));
+    if (!heap) {
+        printf("out of memory\n");
+        exit(2);
+    }
+    *heap = Ad(0xC0FFEE000055, SDL_BLE_AD_ADVERTISEMENT);
+    memset(heap->name, 'x', sizeof(heap->name));
+    heap->has_name = true;
+    branch = NamePattern(AD_COMPLETE_NAME, "xxxxxxxxxxxxxxxxxxxxxxxxxxxxx");
+    branch.offset = (uint8_t)(sizeof(heap->name) - branch.length);
+    CHECK(SDL_BLE_FilterBranchMatches(&branch, heap));
+    branch.offset = (uint8_t)(branch.offset + 1);
+    CHECK(!SDL_BLE_FilterBranchMatches(&branch, heap));
+    *heap = Ad(0xC0FFEE000055, SDL_BLE_AD_ADVERTISEMENT);
+    for (i = 0; i < SDL_BLE_AD_SERVICES; ++i) {
+        AdService(heap, "d5060001-a904-deb9-4748-2c7f4a124843");
+    }
+    heap->nservices = 1000;
+    CHECK(!AnyBranch(all, count, heap));
+    branch = Pattern(0x07, 0, "00");
+    CHECK(!SDL_BLE_FilterBranchMatches(&branch, heap));
+    branch = Pattern(0x03, 0, "00");
+    CHECK(!SDL_BLE_FilterBranchMatches(&branch, heap));
+    *heap = Ad(0xC0FFEE000055, SDL_BLE_AD_ADVERTISEMENT);
+    for (i = 0; i < SDL_BLE_AD_MANUFACTURER; ++i) {
+        AdMaker(heap, 0x0001, "02");
+    }
+    heap->nmanufacturer = 1000;
+    heap->manufacturer[0].length = 255;
+    CHECK(!AnyBranch(all, count, heap));
+    branch = Pattern(AD_MANUFACTURER, 33, "02");
+    CHECK(!SDL_BLE_FilterBranchMatches(&branch, heap));
+    free(heap);
+}
+
 /* The device table against the part's tables: every UUID of every family as
    lowercase text, the keys, the characteristic flags and service indices, the
    pairing rules and the modules' characteristic indices */
@@ -4400,6 +4868,7 @@ int main(void)
 {
     Test1_Matcher();
     TestMatcherEdges();
+    TestFilterBranches();
     TestTranscription();
     TestContract();
     TestEmitTimes();

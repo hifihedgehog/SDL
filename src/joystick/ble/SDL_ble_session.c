@@ -140,6 +140,225 @@ int SDL_BLE_Match(const SDL_BLEFamily *const *families, int nfamilies, const boo
     return -1;
 }
 
+/* Advertisement filter branches (hifihedgehog/SDL#55) */
+
+/* AD types of the Bluetooth Core Specification Supplement, Part A, 1.1 to 1.4 */
+#define BLE_AD_INCOMPLETE_UUID16  0x02
+#define BLE_AD_COMPLETE_UUID16    0x03
+#define BLE_AD_INCOMPLETE_UUID128 0x06
+#define BLE_AD_COMPLETE_UUID128   0x07
+#define BLE_AD_SHORTENED_NAME     0x08
+#define BLE_AD_COMPLETE_NAME      0x09
+#define BLE_AD_MANUFACTURER       0xFF
+
+/* Adds a branch unless the same one is there. False when max is reached. */
+static bool BLE_AddBranch(SDL_BLEFilterBranch *branches, int max, int *count, const SDL_BLEFilterBranch *branch)
+{
+    int i;
+
+    for (i = 0; i < *count; ++i) {
+        if (memcmp(&branches[i], branch, sizeof(*branch)) == 0) {
+            return true;
+        }
+    }
+    if (*count >= max) {
+        return false;
+    }
+    branches[(*count)++] = *branch;
+    return true;
+}
+
+static bool BLE_AddPattern(SDL_BLEFilterBranch *branches, int max, int *count, uint8_t ad_type,
+                           const uint8_t *bytes, size_t length)
+{
+    SDL_BLEFilterBranch branch;
+
+    memset(&branch, 0, sizeof(branch));
+    branch.kind = SDL_BLE_FILTER_BYTES;
+    branch.ad_type = ad_type;
+    branch.offset = 0;
+    branch.length = (uint8_t)length;
+    memcpy(branch.bytes, bytes, length);
+    return BLE_AddBranch(branches, max, count, &branch);
+}
+
+int SDL_BLE_BuildFilterBranches(const SDL_BLEFamily *const *families, int nfamilies, const bool *enabled,
+                                SDL_BLEFilterBranch *branches, int max)
+{
+    int count = 0;
+    int f, k, t;
+
+    if (max < 0 || (max > 0 && !branches) || (nfamilies > 0 && !families)) {
+        return -1;
+    }
+    for (f = 0; f < nfamilies; ++f) {
+        const SDL_BLEFamily *family = families[f];
+
+        if (!family || (enabled && !enabled[f])) {
+            continue;
+        }
+        for (k = 0; k < family->nkeys && k < SDL_BLE_MAX_KEYS; ++k) {
+            const SDL_BLEMatchKey *key = &family->keys[k];
+
+            /* SDL_BLE_Match never lets a corroborating key decide */
+            if (key->corroborating) {
+                continue;
+            }
+            switch (key->kind) {
+            case SDL_BLE_KEY_NAME_EQUALS:
+            case SDL_BLE_KEY_NAME_PREFIX:
+            case SDL_BLE_KEY_NAME_CONTAINS:
+            {
+                size_t length;
+
+                /* A key with no name matches nothing (BLE_NameMatches) */
+                if (!key->name) {
+                    break;
+                }
+                /* No pattern passes every name, and one longer than
+                   SDL_BLE_FILTER_PATTERN_MAX does not fit. The caller then
+                   cannot filter. */
+                length = strlen(key->name);
+                if (length == 0 || length > SDL_BLE_FILTER_PATTERN_MAX) {
+                    return -1;
+                }
+                /* The name at offset 0 of a complete or a shortened local
+                   name section. A pattern is a prefix match, so an equal key
+                   also passes a longer name, which the matcher then drops.
+                   A contains key passes only a name that starts with it:
+                   the Guitar Hero Live iOS guitar's name, "Ble Guitar" in
+                   PlasticBand's Docs/Instruments/6-Fret Guitar/iOS.md:7, does,
+                   and the guitar's 1523 service branch finds it as well. */
+                if (!BLE_AddPattern(branches, max, &count, BLE_AD_COMPLETE_NAME, (const uint8_t *)key->name, length) ||
+                    !BLE_AddPattern(branches, max, &count, BLE_AD_SHORTENED_NAME, (const uint8_t *)key->name, length)) {
+                    return -1;
+                }
+                break;
+            }
+            case SDL_BLE_KEY_SERVICE:
+            {
+                SDL_BLEFilterBranch branch;
+
+                memset(&branch, 0, sizeof(branch));
+                branch.kind = SDL_BLE_FILTER_SERVICE;
+                branch.service = key->uuid;
+                if (!BLE_AddBranch(branches, max, &count, &branch)) {
+                    return -1;
+                }
+                break;
+            }
+            case SDL_BLE_KEY_MANUFACTURER:
+            {
+                /* A manufacturer section's data starts with the company ID,
+                   low byte first, and the payload follows */
+                uint8_t bytes[3];
+                const int ntypes = (key->ntypes < (int)sizeof(key->types)) ? key->ntypes : (int)sizeof(key->types);
+
+                bytes[0] = (uint8_t)(key->company & 0xFF);
+                bytes[1] = (uint8_t)(key->company >> 8);
+                if (ntypes == 0) {
+                    if (!BLE_AddPattern(branches, max, &count, BLE_AD_MANUFACTURER, bytes, 2)) {
+                        return -1;
+                    }
+                    break;
+                }
+                for (t = 0; t < ntypes; ++t) {
+                    bytes[2] = key->types[t];
+                    if (!BLE_AddPattern(branches, max, &count, BLE_AD_MANUFACTURER, bytes, 3)) {
+                        return -1;
+                    }
+                }
+                break;
+            }
+            default:
+                break;
+            }
+        }
+    }
+    return count;
+}
+
+/* The last 12 bytes of the Bluetooth base UUID, 0000xxxx-0000-1000-8000-00805f9b34fb */
+static const uint8_t BLE_BaseTail[12] = { 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0x80, 0x5f, 0x9b, 0x34, 0xfb };
+
+static bool BLE_IsUUID16(const SDL_BLEUUID *uuid)
+{
+    return uuid->bytes[0] == 0 && uuid->bytes[1] == 0 && memcmp(&uuid->bytes[4], BLE_BaseTail, sizeof(BLE_BaseTail)) == 0;
+}
+
+static bool BLE_PatternIn(const SDL_BLEFilterBranch *branch, const uint8_t *data, size_t length)
+{
+    return (size_t)branch->offset + branch->length <= length &&
+           memcmp(&data[branch->offset], branch->bytes, branch->length) == 0;
+}
+
+bool SDL_BLE_FilterBranchMatches(const SDL_BLEFilterBranch *branch, const SDL_BLEAdvertisement *ad)
+{
+    uint8_t section[SDL_BLE_AD_SERVICES * 16];
+    size_t length;
+    int i, b;
+
+    if (!branch || !ad) {
+        return false;
+    }
+    if (branch->kind == SDL_BLE_FILTER_SERVICE) {
+        for (i = 0; i < ad->nservices && i < SDL_BLE_AD_SERVICES; ++i) {
+            if (SDL_BLE_UUIDEqual(&ad->services[i], &branch->service)) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if (branch->kind != SDL_BLE_FILTER_BYTES || branch->length == 0 || branch->length > SDL_BLE_FILTER_PATTERN_MAX) {
+        return false;
+    }
+    switch (branch->ad_type) {
+    case BLE_AD_COMPLETE_NAME:
+    case BLE_AD_SHORTENED_NAME:
+        /* The parsed name does not keep its section's type */
+        return ad->has_name && BLE_PatternIn(branch, (const uint8_t *)ad->name, BLE_NameLength(ad));
+    case BLE_AD_MANUFACTURER:
+        /* One section per manufacturer entry */
+        for (i = 0; i < ad->nmanufacturer && i < SDL_BLE_AD_MANUFACTURER; ++i) {
+            const SDL_BLEManufacturerData *data = &ad->manufacturer[i];
+            const size_t payload = (data->length < SDL_BLE_AD_MANUFACTURER_DATA) ? data->length : SDL_BLE_AD_MANUFACTURER_DATA;
+
+            section[0] = (uint8_t)(data->company & 0xFF);
+            section[1] = (uint8_t)(data->company >> 8);
+            memcpy(&section[2], data->data, payload);
+            if (BLE_PatternIn(branch, section, 2 + payload)) {
+                return true;
+            }
+        }
+        return false;
+    case BLE_AD_COMPLETE_UUID16:
+    case BLE_AD_INCOMPLETE_UUID16:
+        /* Each 16-bit UUID, low byte first, in one section */
+        length = 0;
+        for (i = 0; i < ad->nservices && i < SDL_BLE_AD_SERVICES; ++i) {
+            if (BLE_IsUUID16(&ad->services[i])) {
+                section[length++] = ad->services[i].bytes[3];
+                section[length++] = ad->services[i].bytes[2];
+            }
+        }
+        return BLE_PatternIn(branch, section, length);
+    case BLE_AD_COMPLETE_UUID128:
+    case BLE_AD_INCOMPLETE_UUID128:
+        /* Each other UUID, in little-endian order, in one section */
+        length = 0;
+        for (i = 0; i < ad->nservices && i < SDL_BLE_AD_SERVICES; ++i) {
+            if (!BLE_IsUUID16(&ad->services[i])) {
+                for (b = 15; b >= 0; --b) {
+                    section[length++] = ad->services[i].bytes[b];
+                }
+            }
+        }
+        return BLE_PatternIn(branch, section, length);
+    default:
+        return false;
+    }
+}
+
 /* Host */
 
 void SDL_BLEHost_Init(SDL_BLEHost *host)

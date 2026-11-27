@@ -1224,6 +1224,22 @@ static void BLE_TakeAdvertisement(const SDL_BLEAdvertisement *advertisement)
     }
 }
 
+// The listener's one filter branch (hifihedgehog/SDL#55): an 0xFF section
+// that starts with Nintendo's company ID, low byte first, since a byte
+// pattern's offset counts from the first byte of the section's data. Every
+// packet BLE_TakeAdvertisement keeps carries one, and its vendor and product
+// check stays the final word.
+static void BLE_GetFilterBranch(SDL_BLEFilterBranch *branch)
+{
+    SDL_zerop(branch);
+    branch->kind = SDL_BLE_FILTER_BYTES;
+    branch->ad_type = 0xFF;
+    branch->offset = 0;
+    branch->length = 2;
+    branch->bytes[0] = (Uint8)(NINTENDO_BLE_COMPANY_ID & 0xFF);
+    branch->bytes[1] = (Uint8)(NINTENDO_BLE_COMPANY_ID >> 8);
+}
+
 // The listener. Counted before the flag is read (ble_listener_calls).
 static void BLE_OnAdvertisement(const SDL_BLEAdvertisement *advertisement, void *userdata)
 {
@@ -2495,6 +2511,7 @@ static bool BLE_LossAfterShutdown(BLE_Controller *ctrl, Uint64 *elapsed_ms)
 // ---------------------------------------------------------------------------
 static bool BLE_JoystickInit(void)
 {
+    SDL_BLEFilterBranch branch;
     BLE_Run *run;
 
     if (!SDL_GetHintBoolean(SDL_HINT_JOYSTICK_BLE_SWITCH2, false)) {
@@ -2521,9 +2538,12 @@ static bool BLE_JoystickInit(void)
 
     // Start the advertisement watcher, or join it when the generic BLE GATT
     // driver started it first. A watcher whose start failed still counts,
-    // and Detect has it started again.
+    // and Detect has it started again. The one filter branch passes the
+    // manufacturer data of Nintendo's company, the only packets
+    // BLE_TakeAdvertisement keeps (hifihedgehog/SDL#55).
+    BLE_GetFilterBranch(&branch);
     SDL_SetAtomicInt(&ble_listening, 1);
-    if (SDL_BLEGATT_AddListener(BLE_OnAdvertisement, NULL)) {
+    if (SDL_BLEGATT_AddListener(BLE_OnAdvertisement, NULL, &branch, 1)) {
         ble.scanning = true;
         ble.watcher_checked = SDL_GetTicks();
     }

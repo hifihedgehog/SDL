@@ -14,7 +14,7 @@ did not start or has stopped, as when the Bluetooth radio was off.
 | Google Daydream controller | The name "Daydream controller" | Before discovery, when Windows holds no bond | Gamepad, "Google Daydream Controller", VID 18D1, PID 9210 |
 | Samsung Gear VR controller | Service 4f63756c-7573-2054-6872-65656d6f7465, or a name starting "Gear VR Controller" | When a subscription needs it | Gamepad, "Samsung Gear VR Controller" |
 | Oculus Go controller | A name starting "OMVR", or service 81265652-3692-ae93-e711-270f223c83b3 | When a subscription needs it | Gamepad, "Oculus Go Controller" |
-| Guitar Hero Live guitar for iOS | A name containing "Ble Guitar", or service 1523 | None | Guitar, "Guitar Hero Live Guitar (iOS)" |
+| Guitar Hero Live guitar for iOS | A name starting "Ble Guitar", or service 1523 | None | Guitar, "Guitar Hero Live Guitar (iOS)" |
 | Zwift Play and Zwift Click | Zwift's company ID 0x094A with type 02, 03, 09 or 0E | None | Gamepad, "Zwift Play (L)", "Zwift Play (R)", "Zwift Play" or "Zwift Click" |
 | Thalmic Myo armband | Service d5060001-a904-deb9-4748-2c7f4a124842 | None | Joystick, "Thalmic Myo Armband" |
 
@@ -70,6 +70,38 @@ Gamepads report their buttons and axes at SDL's gamepad positions, and the
 driver's gamepad mapping names each one. A touchpad also moves the left
 stick. Triggers rest at -32768 on the joystick axis, which the gamepad
 reads as 0.
+
+## Advertisement filters
+
+Windows hands an unfiltered watcher every advertisement the radio hears,
+from every phone, watch and speaker nearby, and each one woke the process.
+Each driver therefore brings the filter branches of the packets it keeps,
+and the transport runs one watcher per branch of their union
+(hifihedgehog/SDL#55). Windows combines the conditions inside one filter
+with AND, so two alternatives need two watchers. A filter applies to one
+packet, as each driver's keep rule does.
+
+- The Switch 2 driver brings one branch: an 0xFF section whose data starts
+  with 53 05, Nintendo's company ID 0x0553 low byte first. Its vendor and
+  product check stays as it was.
+- This driver brings the deciding keys of the families that are on. A name
+  key gives a byte pattern on sections 0x09 and 0x08 at offset 0, so a name
+  that only contains a key's text no longer matches. That changes the
+  guitar's rule from contains to starts with. Its documented name is "Ble
+  Guitar", and its 1523 service still finds it. A service key gives one
+  service filter, and a manufacturer key one 0xFF pattern per type byte,
+  the company ID and then the type. Corroborating keys bring nothing. The
+  matcher still decides what is kept. When the families that are on change,
+  the driver brings the new set, and the transport builds the watchers
+  again.
+- With every family on and the Switch 2 driver listening, 19 watchers run.
+  When a filter cannot be made, or a listener brings no branch, one
+  unfiltered watcher runs in place of the set, as before.
+- A packet two branches pass reaches each driver twice, and the second
+  sighting of an address with a session is dropped.
+- The watchers scan actively, since a name can arrive only in a scan
+  response, and the Myo's service sits at the end of one. One watcher that
+  stops or aborts takes a new set at the next check.
 
 ## Poke Ball Plus
 
@@ -194,6 +226,10 @@ service. This mapping is the fork's own.
 - A device with a rotating address gets a new serial for each connection.
 - Whether Windows opens a device again while the close of its previous
   link hangs is not known.
+- No offline test runs the filtered watchers, since the driver tests replace
+  the transport. The filters' WinRT calls ran on no radio before release. A
+  ServiceUuids filter was measured with a 16-bit UUID only, and btleplug
+  reports that a 128-bit one drops matching packets on some adapters.
 
 ## Tests
 
