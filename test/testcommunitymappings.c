@@ -19,8 +19,11 @@
    1. Every generated row parses: SDL_AddGamepadMapping finds it already in the
       built-in database, and every one of its fields becomes a binding when a
       gamepad opens with it.
-   2. No generated vendor and product pair appears in SDL_gamepad_db.h on any
-      platform, or in controller_list.h.
+   2. No generated vendor and product pair appears in a part of
+      SDL_gamepad_db.h a Windows build compiles, or in controller_list.h,
+      and at least one generated row maps a device SDL maps only on another
+      platform. The test reads the header's sections itself and checks that
+      reading against the library's own lookups.
    3. A GUID built the way the DirectInput backend builds it, with a nonzero
       version and a device name, resolves to the row.
    4. No HIDAPI driver supports the device, whether or not a hint enables it.
@@ -107,51 +110,134 @@ static bool SplitRow(const char *text, Row *row)
     return row->vendor && row->product && version == 0 && crc == 0;
 }
 
-/* Vendor and product pairs of every quoted GUID in a C source, comments skipped. */
-static int CollectPairs(const char *text, size_t length, Uint32 *pairs, int capacity)
+/* One quoted GUID of SDL_gamepad_db.h */
+typedef struct DbGUID
+{
+    char guid[33];
+    Uint32 pair;  /* (vendor << 16) | product */
+    bool windows; /* In a part a Windows build compiles */
+    bool crc;     /* Its row has a crc: field, which a lookup by GUID alone does not match */
+} DbGUID;
+
+static bool IsWord(const char *line, size_t length, const char *word)
+{
+    const size_t word_length = SDL_strlen(word);
+    size_t i;
+
+    for (i = 0; i + word_length <= length; ++i) {
+        if (SDL_strncmp(line + i, word, word_length) == 0 &&
+            (i == 0 || !(SDL_isalnum((unsigned char)line[i - 1]) || line[i - 1] == '_')) &&
+            (i + word_length == length || !(SDL_isalnum((unsigned char)line[i + word_length]) || line[i + word_length] == '_'))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Every quoted GUID of SDL_gamepad_db.h with a vendor and product, and
+   whether a Windows build compiles it: inside a section whose condition names
+   SDL_JOYSTICK_XINPUT or SDL_JOYSTICK_DINPUT, or outside every section. This
+   reading is the test's own, line by line, and TestNoOverlap checks it
+   against the library. Returns the count, or -1 for a directive it does not
+   read. */
+static int CollectGUIDs(const char *text, size_t length, DbGUID *guids, int capacity)
 {
     size_t i = 0;
-    int count = 0;
+    int count = 0, depth = 0;
+    bool windows = false, comment = false;
 
     while (i < length) {
-        if (text[i] == '/' && i + 1 < length && text[i + 1] == '/') {
-            while (i < length && text[i] != '\n') {
-                ++i;
-            }
-        } else if (text[i] == '/' && i + 1 < length && text[i + 1] == '*') {
-            i += 2;
-            while (i + 1 < length && !(text[i] == '*' && text[i + 1] == '/')) {
-                ++i;
-            }
-            i += 2;
-        } else if (text[i] == '"') {
-            const size_t start = ++i;
-            while (i < length && text[i] != '"') {
-                i += (text[i] == '\\') ? 2 : 1;
-            }
-            if (i - start >= 33 && text[start + 32] == ',') {
-                char guid[33];
-                bool hex = true;
-                int j;
-                for (j = 0; j < 32; ++j) {
-                    hex = hex && SDL_isxdigit((unsigned char)text[start + j]);
+        const char *line_end = (const char *)memchr(text + i, '\n', length - i);
+        const size_t line_length = line_end ? (size_t)(line_end - (text + i)) : length - i;
+        const char *line = text + i;
+        size_t j = 0;
+
+        i += line_length + (line_end ? 1 : 0);
+        while (j < line_length && (line[j] == ' ' || line[j] == '\t')) {
+            ++j;
+        }
+        if (!comment && j < line_length && line[j] == '#') {
+            if (SDL_strncmp(line + j, "#ifdef ", 7) == 0 || SDL_strncmp(line + j, "#if ", 4) == 0) {
+                if (depth != 0) {
+                    return -1;
                 }
-                if (hex) {
-                    Uint16 vendor = 0, product = 0;
-                    SDL_memcpy(guid, &text[start], 32);
-                    guid[32] = '\0';
-                    SDL_GetJoystickGUIDInfo(SDL_StringToGUID(guid), &vendor, &product, NULL, NULL);
-                    if (vendor && product && count < capacity) {
-                        pairs[count++] = ((Uint32)vendor << 16) | product;
+                depth = 1;
+                windows = IsWord(line, line_length, "SDL_JOYSTICK_XINPUT") || IsWord(line, line_length, "SDL_JOYSTICK_DINPUT");
+            } else if (SDL_strncmp(line + j, "#endif", 6) == 0) {
+                if (depth != 1) {
+                    return -1;
+                }
+                depth = 0;
+                windows = false;
+            } else if (SDL_strncmp(line + j, "#include", 8) != 0) {
+                return -1;
+            }
+            continue;
+        }
+        for (; j < line_length; ++j) {
+            if (comment) {
+                if (line[j] == '*' && j + 1 < line_length && line[j + 1] == '/') {
+                    comment = false;
+                    ++j;
+                }
+            } else if (line[j] == '/' && j + 1 < line_length && line[j + 1] == '/') {
+                break;
+            } else if (line[j] == '/' && j + 1 < line_length && line[j + 1] == '*') {
+                comment = true;
+                ++j;
+            } else if (line[j] == '"') {
+                const size_t start = ++j;
+                while (j < line_length && line[j] != '"') {
+                    j += (line[j] == '\\') ? 2 : 1;
+                }
+                if (j - start >= 33 && line[start + 32] == ',') {
+                    bool hex = true;
+                    int k;
+                    for (k = 0; k < 32; ++k) {
+                        hex = hex && SDL_isxdigit((unsigned char)line[start + k]);
+                    }
+                    if (hex && count < capacity) {
+                        DbGUID *entry = &guids[count];
+                        Uint16 vendor = 0, product = 0;
+                        SDL_memcpy(entry->guid, &line[start], 32);
+                        entry->guid[32] = '\0';
+                        SDL_GetJoystickGUIDInfo(SDL_StringToGUID(entry->guid), &vendor, &product, NULL, NULL);
+                        if (vendor && product) {
+                            entry->pair = ((Uint32)vendor << 16) | product;
+                            entry->windows = (depth == 0 || windows);
+                            entry->crc = IsWord(&line[start], j - start, "crc");
+                            ++count;
+                        }
                     }
                 }
             }
-            ++i;
-        } else {
-            ++i;
         }
     }
-    return count;
+    return depth == 0 ? count : -1;
+}
+
+static bool HasWindowsPair(const DbGUID *guids, int count, Uint32 pair)
+{
+    int i;
+
+    for (i = 0; i < count; ++i) {
+        if (guids[i].windows && guids[i].pair == pair) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool IsGeneratedPair(const Row *rows, int row_count, Uint32 pair)
+{
+    int i;
+
+    for (i = 0; i < row_count; ++i) {
+        if ((((Uint32)rows[i].vendor << 16) | rows[i].product) == pair) {
+            return true;
+        }
+    }
+    return false;
 }
 
 /* A binding element as SDL's mapping parser accepts it: a gamepad button or
@@ -319,13 +405,14 @@ static void TestDirectInputGUIDs(const Row *rows, int row_count)
               "%s: the DirectInput GUID lacks a version or a name CRC", row->guid);
 
         /* The row's own GUID finds the built-in mapping. A row with no hint
-           field is stored exactly as written. A label hint makes SDL rename
-           face buttons, which the parse test covers. */
+           field is stored exactly as written. A label hint, the row's own or
+           the one SDL_gamepad.c gives a GameCube controller's row, makes SDL
+           rename face buttons, which the parse test covers. */
         own = SDL_GetGamepadMappingForGUID(SDL_StringToGUID(row->guid));
         SDL_snprintf(expected, sizeof(expected), "%s%splatform:%s,", row->text,
                      row->text[SDL_strlen(row->text) - 1] == ',' ? "" : ",", SDL_GetPlatform());
         CHECK(own != NULL, "%s: own GUID finds no mapping: %s", row->guid, SDL_GetError());
-        if (own && !SDL_strstr(row->fields, "hint:")) {
+        if (own && !SDL_strstr(row->fields, "hint:") && !SDL_strstr(own, "hint:")) {
             CHECK(SDL_strcmp(own, expected) == 0, "%s: own GUID resolves to %s", row->guid, own);
         }
 
@@ -337,41 +424,82 @@ static void TestDirectInputGUIDs(const Row *rows, int row_count)
     }
 }
 
-/* 2. Nothing the fork curates is overridden. */
+/* 2. Nothing SDL maps on Windows is overridden, and a device SDL maps only
+   on another platform keeps its row (hifihedgehog/SDL#53). */
 static void TestNoOverlap(const Row *rows, int row_count, const char *gamepad_db_path)
 {
-    static Uint32 pairs[8192];
+    static DbGUID guids[8192];
     size_t length = 0;
     char *text = (char *)SDL_LoadFile(gamepad_db_path, &length);
-    int pair_count, i, j;
+    int guid_count, windows_count = 0, other_only = 0, kept_elsewhere = 0, compiled = 0, absent = 0, i;
     size_t k;
 
     CHECK(text != NULL, "couldn't read %s", gamepad_db_path);
     if (!text) {
         return;
     }
-    pair_count = CollectPairs(text, length, pairs, (int)ARRAY_COUNT(pairs));
-    CHECK(pair_count > 500 && pair_count < (int)ARRAY_COUNT(pairs), "%d pairs read from %s", pair_count, gamepad_db_path);
+    guid_count = CollectGUIDs(text, length, guids, (int)ARRAY_COUNT(guids));
+    CHECK(guid_count > 500 && guid_count < (int)ARRAY_COUNT(guids), "%d GUIDs read from %s, or a directive the test does not read",
+          guid_count, gamepad_db_path);
+    if (guid_count <= 0) {
+        SDL_free(text);
+        return;
+    }
+    for (i = 0; i < guid_count; ++i) {
+        windows_count += guids[i].windows;
+    }
+    CHECK(windows_count > 200 && windows_count < guid_count, "%d of %d GUIDs read as compiled on Windows", windows_count, guid_count);
 
-    /* Positive controls: a pair SDL_gamepad_db.h curates and one controller_list.h lists. */
+    /* Positive controls: a pair SDL_gamepad_db.h maps in its DirectInput
+       section, one it maps only on macOS, and one controller_list.h lists. */
     {
-        bool curated = false, listed = false;
-        for (j = 0; j < pair_count; ++j) {
-            curated = curated || pairs[j] == 0x2DC83019; /* 8BitDo 64 Bluetooth Controller */
+        bool macos_only = false, listed = false;
+        for (i = 0; i < guid_count; ++i) {
+            macos_only = macos_only || guids[i].pair == 0x35371022; /* GameSir G7 Pro, macOS section only */
         }
         for (k = 0; k < ARRAY_COUNT(arrControllers); ++k) {
             listed = listed || arrControllers[k].m_unDeviceID == 0x045E028E; /* Xbox 360 Controller */
         }
-        CHECK(curated, "the scan of %s misses 2DC8:3019", gamepad_db_path);
+        CHECK(HasWindowsPair(guids, guid_count, 0x2DC83019), "the scan of %s misses 2DC8:3019 on Windows", gamepad_db_path);
+        CHECK(macos_only && !HasWindowsPair(guids, guid_count, 0x35371022), "the scan of %s reads 3537:1022 as %s", gamepad_db_path,
+              macos_only ? "compiled on Windows" : "absent");
         CHECK(listed, "controller_list.h misses 045E:028E");
     }
+
+    /* The reading agrees with the library this test links, which a Windows
+       build compiled: every GUID read as compiled resolves, and every GUID of
+       a pair mapped only elsewhere resolves to nothing, unless a generated
+       row now maps it. */
+    for (i = 0; i < guid_count; ++i) {
+        char *mapping;
+        /* A GUID with a driver signature in byte 14, such as HIDAPI's 'h',
+           gets the mapping SDL makes for that driver */
+        if (guids[i].crc || SDL_strncmp(guids[i].guid + 28, "00", 2) != 0) {
+            continue;
+        }
+        mapping = SDL_GetGamepadMappingForGUID(SDL_StringToGUID(guids[i].guid));
+        if (guids[i].windows) {
+            ++compiled;
+            CHECK(mapping != NULL, "%s is read as compiled on Windows and resolves to nothing", guids[i].guid);
+        } else if (!HasWindowsPair(guids, guid_count, guids[i].pair) && !IsGeneratedPair(rows, row_count, guids[i].pair)) {
+            ++absent;
+            CHECK(mapping == NULL, "%s is read as compiled only elsewhere and resolves to %s", guids[i].guid, mapping);
+        }
+        SDL_free(mapping);
+    }
+    CHECK(compiled > 200 && absent > 50, "%d compiled and %d absent GUIDs checked against the library", compiled, absent);
+
     for (i = 0; i < row_count; ++i) {
         const Uint32 pair = ((Uint32)rows[i].vendor << 16) | rows[i].product;
         bool found = false;
-        for (j = 0; j < pair_count; ++j) {
-            found = found || pairs[j] == pair;
+        int j;
+
+        CHECK(!HasWindowsPair(guids, guid_count, pair), "%s %s: SDL_gamepad_db.h already maps %04X:%04X on Windows",
+              rows[i].guid, rows[i].name, rows[i].vendor, rows[i].product);
+        for (j = 0; j < guid_count && !found; ++j) {
+            found = guids[j].pair == pair;
         }
-        CHECK(!found, "%s %s: SDL_gamepad_db.h already maps %04X:%04X", rows[i].guid, rows[i].name, rows[i].vendor, rows[i].product);
+        kept_elsewhere += found;
 
         found = false;
         for (k = 0; k < ARRAY_COUNT(arrControllers); ++k) {
@@ -379,6 +507,14 @@ static void TestNoOverlap(const Row *rows, int row_count, const char *gamepad_db
         }
         CHECK(!found, "%s %s: controller_list.h lists %04X:%04X", rows[i].guid, rows[i].name, rows[i].vendor, rows[i].product);
     }
+    for (i = 0; i < guid_count; ++i) {
+        other_only += !guids[i].windows;
+    }
+    /* The rule this test guards: under an every-platform rule no generated
+       row would map a device SDL_gamepad_db.h maps anywhere. */
+    CHECK(kept_elsewhere > 0, "no generated row maps a device SDL_gamepad_db.h maps only on another platform");
+    printf("%d GUIDs in SDL_gamepad_db.h, %d compiled on Windows, %d elsewhere. %d generated rows map a device SDL maps only elsewhere.\n",
+           guid_count, windows_count, other_only, kept_elsewhere);
     SDL_free(text);
 }
 
