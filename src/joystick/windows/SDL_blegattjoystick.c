@@ -292,6 +292,7 @@ static BLEGATT_Connection *blegatt_new; /* From the listener, not yet taken by D
 static bool blegatt_initialized;
 static bool blegatt_transport; /* SDL_BLEGATT_Init has succeeded */
 static bool blegatt_listening;
+static bool blegatt_listened[SDL_BLE_FAMILY_COUNT]; /* The families the listener's filter branches were built for */
 static Uint64 blegatt_watcher_checked; /* When Detect last had the watcher checked */
 static SDL_AtomicInt blegatt_hints_changed;
 static BLEGATT_Connection *blegatt_connections;
@@ -1218,6 +1219,22 @@ static bool BLEGATT_GetEnabled(bool *enabled)
     return any;
 }
 
+/* The listener's filter branches: those of the deciding keys of the enabled
+   families, the keys SDL_BLE_Match reads, so Windows hands the process only
+   packets a family can match (hifihedgehog/SDL#55). More than the transport
+   takes leaves none, and the listener then takes every advertisement. */
+static int BLEGATT_GetBranches(const bool *enabled, SDL_BLEFilterBranch *branches)
+{
+    const int count = SDL_BLE_BuildFilterBranches(SDL_BLE_Families, SDL_BLE_FAMILY_COUNT, enabled, branches,
+                                                  SDL_BLE_MAX_FILTER_BRANCHES);
+    if (count < 0) {
+        SDL_LogDebug(SDL_LOG_CATEGORY_INPUT, "BLE GATT: the families on need more than %d filter branches, so no filter",
+                     SDL_BLE_MAX_FILTER_BRANCHES);
+        return 0;
+    }
+    return count;
+}
+
 /* Removes the listener and logs what it heard, as counts */
 static void BLEGATT_StopListening(void)
 {
@@ -1260,18 +1277,32 @@ static void BLEGATT_ApplyHints(void)
        transport's runtime runs from Init to Quit, but no scan runs without a
        listener. */
     if (any && !blegatt_listening) {
+        SDL_BLEFilterBranch branches[SDL_BLE_MAX_FILTER_BRANCHES];
+        int nbranches;
+
         if (!blegatt_transport) {
             SDL_LogDebug(SDL_LOG_CATEGORY_INPUT, "BLE GATT: the WinRT Bluetooth LE transport is not available");
             return;
         }
         SDL_SetAtomicInt(&blegatt_heard, 0);
         SDL_SetAtomicInt(&blegatt_connects, 0);
-        blegatt_listening = SDL_BLEGATT_AddListener(BLEGATT_Listener, NULL);
+        nbranches = BLEGATT_GetBranches(enabled, branches);
+        blegatt_listening = SDL_BLEGATT_AddListener(BLEGATT_Listener, NULL, branches, nbranches);
         if (blegatt_listening) {
+            SDL_memcpy(blegatt_listened, enabled, sizeof(blegatt_listened));
             blegatt_watcher_checked = SDL_GetTicks();
             SDL_LogDebug(SDL_LOG_CATEGORY_INPUT, "BLE GATT: watching advertisements");
         } else {
             SDL_LogDebug(SDL_LOG_CATEGORY_INPUT, "BLE GATT: the advertisement watcher could not start");
+        }
+    } else if (any && blegatt_listening && SDL_memcmp(enabled, blegatt_listened, sizeof(blegatt_listened)) != 0) {
+        /* Other families on: the listener is added again with their branches,
+           and keeps its place in the transport */
+        SDL_BLEFilterBranch branches[SDL_BLE_MAX_FILTER_BRANCHES];
+        const int nbranches = BLEGATT_GetBranches(enabled, branches);
+
+        if (SDL_BLEGATT_AddListener(BLEGATT_Listener, NULL, branches, nbranches)) {
+            SDL_memcpy(blegatt_listened, enabled, sizeof(blegatt_listened));
         }
     } else if (!any && blegatt_listening) {
         BLEGATT_StopListening();

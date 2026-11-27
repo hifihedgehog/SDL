@@ -96,6 +96,42 @@ typedef struct SDL_BLEMatch
 extern int SDL_BLE_Match(const SDL_BLEFamily *const *families, int nfamilies, const bool *enabled,
                          const SDL_BLEAdvertisement *ad, uint8_t *variant);
 
+/* One advertisement filter branch (hifihedgehog/SDL#55). Windows combines
+   the conditions inside one BluetoothLEAdvertisementFilter with AND, so the
+   transport runs one filtered watcher per branch. A packet that matches any
+   branch reaches the listeners, and the matcher still decides what is kept. */
+#define SDL_BLE_FILTER_PATTERN_MAX  29
+#define SDL_BLE_MAX_FILTER_BRANCHES 32
+
+typedef enum SDL_BLEFilterKind
+{
+    SDL_BLE_FILTER_BYTES,  /* A byte pattern: ad_type, offset, length, bytes */
+    SDL_BLE_FILTER_SERVICE /* One UUID in Advertisement.ServiceUuids */
+} SDL_BLEFilterKind;
+
+typedef struct SDL_BLEFilterBranch
+{
+    uint8_t kind;    /* SDL_BLEFilterKind */
+    uint8_t ad_type; /* SDL_BLE_FILTER_BYTES: the AD type of the section */
+    uint8_t offset;  /* From the first byte of the section's data */
+    uint8_t length;  /* 1 to SDL_BLE_FILTER_PATTERN_MAX */
+    uint8_t bytes[SDL_BLE_FILTER_PATTERN_MAX];
+    SDL_BLEUUID service; /* SDL_BLE_FILTER_SERVICE */
+} SDL_BLEFilterBranch;
+
+/* The branches of the deciding keys of the enabled families, the keys
+   SDL_BLE_Match reads. Returns how many it wrote, or -1 when more than max
+   are needed. enabled may be NULL for every family. */
+extern int SDL_BLE_BuildFilterBranches(const SDL_BLEFamily *const *families, int nfamilies, const bool *enabled,
+                                       SDL_BLEFilterBranch *branches, int max);
+
+/* Whether Windows passes this parsed advertisement through the branch: every
+   condition of the branch holds, and a byte pattern is a prefix match at its
+   offset in a section of its type. Sections are rebuilt from the parsed
+   fields: 0x09 and 0x08 from the name, 0xFF from each manufacturer entry
+   (company low byte, high byte, payload), and the service list. */
+extern bool SDL_BLE_FilterBranchMatches(const SDL_BLEFilterBranch *branch, const SDL_BLEAdvertisement *ad);
+
 typedef struct SDL_BLEHostEntry
 {
     uint64_t address;

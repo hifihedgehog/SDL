@@ -229,12 +229,13 @@ typedef enum FakeKind
     FAKE_READ,
     FAKE_WRITE,
     FAKE_CLOSE,
-    FAKE_CHECK_WATCHER
+    FAKE_CHECK_WATCHER,
+    FAKE_UPDATE_LISTENER /* The listener added again with new filter branches */
 } FakeKind;
 
 static const char *const fake_kind_names[] = {
     "init", "quit", "add listener", "remove listener", "open", "pair", "remove bond",
-    "discover", "subscribe", "read", "write", "close", "check watcher"
+    "discover", "subscribe", "read", "write", "close", "check watcher", "update listener"
 };
 
 typedef struct FakeCall
@@ -296,6 +297,10 @@ typedef struct FakeTransport
     int listeners_removed;
     SDL_BLEGATT_Listener listener;
     void *listener_userdata;
+    /* The filter branches the listener brought last (hifihedgehog/SDL#55) */
+    int nbranches;
+    SDL_BLEFilterBranch branches[SDL_BLE_MAX_FILTER_BRANCHES];
+    int bad_branches; /* A count outside 0 to SDL_BLE_MAX_FILTER_BRANCHES, or NULL branches */
     bool watcher_aborted;         /* The next check finds the watcher stopped */
     int watcher_restarts;
     int checks_without_listener;  /* A watcher check with no listener added */
@@ -544,18 +549,34 @@ bool Fake_BLEGATT_CheckWatcher(void)
     return call.result;
 }
 
-bool Fake_BLEGATT_AddListener(SDL_BLEGATT_Listener listener, void *userdata)
+/* The listener added again with the same userdata takes its new branches,
+   as the transport keeps its place (SDL_ble_gatt.h) */
+bool Fake_BLEGATT_AddListener(SDL_BLEGATT_Listener listener, void *userdata, const SDL_BLEFilterBranch *branches,
+                              int nbranches)
 {
     FakeCall call;
+    bool update;
 
     SDL_LockMutex(fake.mutex);
-    ++fake.listeners_added;
-    if (fake.listener) {
-        ++fake.bad_calls; /* A second listener while one is in place */
+    update = (fake.listener && fake.listener == listener && fake.listener_userdata == userdata);
+    if (!update) {
+        ++fake.listeners_added;
+        if (fake.listener) {
+            ++fake.bad_calls; /* A second listener while one is in place */
+        }
     }
     fake.listener = listener;
     fake.listener_userdata = userdata;
-    Fake_Call(&call, FAKE_ADD_LISTENER, -1);
+    if (nbranches < 0 || nbranches > SDL_BLE_MAX_FILTER_BRANCHES || (nbranches > 0 && !branches)) {
+        ++fake.bad_branches;
+        fake.nbranches = 0;
+    } else {
+        fake.nbranches = nbranches;
+        if (nbranches > 0) {
+            SDL_memcpy(fake.branches, branches, sizeof(branches[0]) * (size_t)nbranches);
+        }
+    }
+    Fake_Call(&call, update ? FAKE_UPDATE_LISTENER : FAKE_ADD_LISTENER, -1);
     call.result = true;
     Fake_Record(&call);
     SDL_UnlockMutex(fake.mutex);
@@ -911,6 +932,39 @@ static int DT_Link(Uint64 address)
     }
     SDL_UnlockMutex(fake.mutex);
     return index;
+}
+
+/* Whether two filter branches ask for the same packets, field by field */
+static bool DT_SameBranch(const SDL_BLEFilterBranch *a, const SDL_BLEFilterBranch *b)
+{
+    if (a->kind != b->kind) {
+        return false;
+    }
+    if (a->kind == SDL_BLE_FILTER_SERVICE) {
+        return SDL_memcmp(a->service.bytes, b->service.bytes, sizeof(a->service.bytes)) == 0;
+    }
+    return a->ad_type == b->ad_type && a->offset == b->offset && a->length == b->length &&
+           a->length <= SDL_BLE_FILTER_PATTERN_MAX && SDL_memcmp(a->bytes, b->bytes, a->length) == 0;
+}
+
+/* Whether the listener's last branches are the builder's for these families
+   (hifihedgehog/SDL#55). *count gets how many the listener brought. */
+static bool DT_BranchesAre(const bool *enabled, int *count)
+{
+    SDL_BLEFilterBranch expected[SDL_BLE_MAX_FILTER_BRANCHES];
+    const int nexpected = SDL_BLE_BuildFilterBranches(SDL_BLE_Families, SDL_BLE_FAMILY_COUNT, enabled, expected,
+                                                      SDL_BLE_MAX_FILTER_BRANCHES);
+    bool same;
+    int i;
+
+    SDL_LockMutex(fake.mutex);
+    *count = fake.nbranches;
+    same = (nexpected > 0 && fake.nbranches == nexpected);
+    for (i = 0; same && i < nexpected; ++i) {
+        same = DT_SameBranch(&fake.branches[i], &expected[i]);
+    }
+    SDL_UnlockMutex(fake.mutex);
+    return same;
 }
 
 static bool DT_ListenerPresent(void)
@@ -1935,6 +1989,7 @@ static int DT_Stop(void)
         DT_CHECK(fake.links[i]->closes == 1, "link %d was closed %d times", i, fake.links[i]->closes);
     }
     DT_CHECK(fake.bad_calls == 0, "%d calls used a link the fake never opened or had closed", fake.bad_calls);
+    DT_CHECK(fake.bad_branches == 0, "the listener brought %d branch lists the transport cannot take", fake.bad_branches);
     DT_CHECK(fake.null_closes == 0, "SDL_BLEGATT_Close ran %d times with no link", fake.null_closes);
     DT_CHECK(fake.early_quits == 0, "SDL_BLEGATT_Quit ran while %d links were open or opening", fake.early_quits);
     SDL_UnlockMutex(fake.mutex);
@@ -2886,6 +2941,8 @@ static void ScenarioQuitWhileOpening(void)
    adds it at the next joystick update, from whatever thread runs that,
    turning every family off removes the listener and logs what it heard, as
    counts, and SDL_Quit leaves every start balanced. */
+static void DT_SW2Ad(SDL_BLEAdvertisement *ad, Uint64 address, Uint16 product);
+
 static void ScenarioHintOff(void)
 {
     static const Uint8 samsung[2] = { 0x01, 0x00 };
@@ -2894,8 +2951,9 @@ static void ScenarioHintOff(void)
     const char *value;
     size_t i;
     int lines;
+    int nbranches = 0;
 
-    DT_Begin("j", "hints at any time, the listener and its counts");
+    DT_Begin("j", "hints at any time, the listener, its filter branches and its counts");
     value = SDL_GetHint(DT_HINT_BLE);
     DT_CHECK(value == NULL, "SDL_JOYSTICK_BLE is \"%s\" before the test sets it, from the environment", value ? value : "");
     if (DT_Start(NULL, NULL)) {
@@ -2910,6 +2968,9 @@ static void ScenarioHintOff(void)
         DT_SetHint(DT_HINT_BLE, "1");
         DT_CHECK(DT_WaitListenerElsewhere(true, DT_WAIT_MS), "no listener after SDL_JOYSTICK_BLE turned on after SDL_Init");
         DT_CHECK(DT_Count(FAKE_INIT, -1) == 1, "SDL_BLEGATT_Init ran %d times", DT_Count(FAKE_INIT, -1));
+        /* The listener brings the branches of every family's deciding keys */
+        DT_CHECK(DT_BranchesAre(NULL, &nbranches), "the listener brought %d filter branches, not the builder's for every family",
+                 nbranches);
 
         /* Two advertisements that match no family, a name and Samsung's
            company alone, then a Poke Ball that connects */
@@ -2947,13 +3008,28 @@ static void ScenarioHintOff(void)
        until every family is off */
     Fake_Reset();
     if (DT_Start(NULL, NULL)) {
+        bool families[SDL_BLE_FAMILY_COUNT];
+
         DT_SetHint(dt_family_hints[SDL_BLE_FAMILY_MYO], "1");
         DT_CHECK(DT_WaitListener(true, DT_WAIT_MS), "no listener after the Myo's hint turned on");
+        /* The Myo's branches alone (hifihedgehog/SDL#55) */
+        SDL_zeroa(families);
+        families[SDL_BLE_FAMILY_MYO] = true;
+        DT_CHECK(DT_BranchesAre(families, &nbranches), "the listener brought %d filter branches, not the Myo's", nbranches);
         DT_SetHint(DT_HINT_BLE, "1");
+        DT_CHECK(DT_WaitCalls(FAKE_UPDATE_LISTENER, -1, 1, DT_WAIT_MS), "the listener kept the Myo's branches with every family on");
         DT_SetHint(dt_family_hints[SDL_BLE_FAMILY_MYO], "0");
+        DT_CHECK(DT_WaitCalls(FAKE_UPDATE_LISTENER, -1, 2, DT_WAIT_MS), "the listener kept the Myo's branches with the Myo off");
         DT_PumpFor(DT_QUIET_MS);
         DT_CHECK(DT_ListenerPresent(), "the listener went although six families stay on");
         DT_CHECK(DT_Count(FAKE_ADD_LISTENER, -1) == 1, "the listener was added %d times", DT_Count(FAKE_ADD_LISTENER, -1));
+        DT_CHECK(DT_Count(FAKE_UPDATE_LISTENER, -1) == 2, "the listener took new branches %d times for two changes",
+                 DT_Count(FAKE_UPDATE_LISTENER, -1));
+        /* Every family but the Myo: a new set, without the Myo's branches */
+        SDL_memset(families, 1, sizeof(families));
+        families[SDL_BLE_FAMILY_MYO] = false;
+        DT_CHECK(DT_BranchesAre(families, &nbranches), "the listener brought %d filter branches, not those of every family but the Myo",
+                 nbranches);
         DT_SetHint(DT_HINT_BLE, "0");
         DT_CHECK(DT_WaitListener(false, DT_WAIT_MS), "the listener stayed with every family off");
     }
@@ -4911,6 +4987,29 @@ static void ScenarioSwitch2WatcherCheck(void)
     }
     if (!DT_CHECK(DT_Count(FAKE_ADD_LISTENER, -1) == 1 && DT_ListenerPresent(), "the Switch 2 driver added no listener")) {
         goto done;
+    }
+    /* One branch, an 0xFF section that starts with Nintendo's company ID,
+       0x0553, low byte first (hifihedgehog/SDL#55). A Pro Controller's
+       advertisement passes it. */
+    {
+        SDL_BLEFilterBranch want;
+        SDL_BLEAdvertisement sw2;
+        bool passes;
+
+        SDL_zero(want);
+        want.kind = SDL_BLE_FILTER_BYTES;
+        want.ad_type = 0xFF;
+        want.offset = 0;
+        want.length = 2;
+        want.bytes[0] = 0x53;
+        want.bytes[1] = 0x05;
+        DT_SW2Ad(&sw2, 0x98B6E9000055ULL, USB_PRODUCT_NINTENDO_SWITCH2_PRO);
+        SDL_LockMutex(fake.mutex);
+        DT_CHECK(fake.nbranches == 1 && DT_SameBranch(&fake.branches[0], &want),
+                 "the Switch 2 driver brought %d filter branches, not its one 0xFF branch 53 05", fake.nbranches);
+        passes = (fake.nbranches == 1 && SDL_BLE_FilterBranchMatches(&fake.branches[0], &sw2));
+        SDL_UnlockMutex(fake.mutex);
+        DT_CHECK(passes, "a Pro Controller's advertisement does not pass the Switch 2 driver's branch");
     }
     start = SDL_GetTicks();
     for (;;) {
