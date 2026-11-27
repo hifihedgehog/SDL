@@ -180,7 +180,6 @@
 #define USB_PRODUCT_NACON_REVOLUTION_5_PRO_PS4_WIRED      0x0d17
 #define USB_PRODUCT_NACON_REVOLUTION_5_PRO_PS5_WIRELESS   0x0d18
 #define USB_PRODUCT_NACON_REVOLUTION_5_PRO_PS5_WIRED      0x0d19
-#define USB_PRODUCT_NACON_REVOLUTION_X_UNLIMITED_BT       0x0689
 #define USB_PRODUCT_NAMCO_GUNCON2                         0x016a // Shared with the EMS LCD TopGun
 #define USB_PRODUCT_NAMCO_GUNCON3                         0x0800
 #define USB_PRODUCT_NAMCO_H050_USJC                       0x0900 // "H050 USJ(C) PCB rev00", used when it identifies as a USIO

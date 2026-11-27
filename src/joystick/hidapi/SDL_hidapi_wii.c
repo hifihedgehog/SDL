@@ -1833,14 +1833,13 @@ static void PostStickCalibrated(Uint64 timestamp, SDL_Joystick *joystick, StickC
 }
 
 /* Send button data to SDL
- *`hat` is a pointer where any dpad data will be written, rather than getting sent as joystick buttons
  *`defs` is a mapping for each bit to which button it represents.  0xFF indicates an unused bit
  *`data` is the button data from the controller
  *`size` is the number of bytes in `data` and the number of arrays of 8 mappings in `defs`
  *`on` is the joystick value to be sent if a bit is on
  *`off` is the joystick value to be sent if a bit is off
  */
-static void PostPackedButtonData(Uint64 timestamp, SDL_Joystick *joystick, Uint8 *hat, const Uint8 defs[][8], const Uint8 *data, int size, bool on, bool off)
+static void PostPackedButtonData(Uint64 timestamp, SDL_Joystick *joystick, const Uint8 defs[][8], const Uint8 *data, int size, bool on, bool off)
 {
     int i, j;
 
@@ -1849,32 +1848,7 @@ static void PostPackedButtonData(Uint64 timestamp, SDL_Joystick *joystick, Uint8
             Uint8 button = defs[i][j];
             if (button != 0xFF) {
                 bool down = (data[i] >> j) & 1 ? on : off;
-                switch (button)
-                {
-                    case SDL_GAMEPAD_BUTTON_DPAD_UP:
-                        if (down) {
-                            *hat |= SDL_HAT_UP;
-                        }
-                        break;
-                    case SDL_GAMEPAD_BUTTON_DPAD_DOWN:
-                        if (down) {
-                            *hat |= SDL_HAT_DOWN;
-                        }
-                        break;
-                    case SDL_GAMEPAD_BUTTON_DPAD_LEFT:
-                        if (down) {
-                            *hat |= SDL_HAT_LEFT;
-                        }
-                        break;
-                    case SDL_GAMEPAD_BUTTON_DPAD_RIGHT:
-                        if (down) {
-                            *hat |= SDL_HAT_RIGHT;
-                        }
-                        break;
-                    default:
-                        SDL_SendJoystickButton(timestamp, joystick, button, down);
-                        break;
-                }
+                SDL_SendJoystickButton(timestamp, joystick, button, down);
             }
         }
     }
@@ -1941,7 +1915,7 @@ static void HandleWiiUProButtonData(SDL_DriverWii_Context *ctx, SDL_Joystick *jo
 {
     static const Uint8 axes[] = { SDL_GAMEPAD_AXIS_LEFTX, SDL_GAMEPAD_AXIS_RIGHTX, SDL_GAMEPAD_AXIS_LEFTY, SDL_GAMEPAD_AXIS_RIGHTY };
     const Uint8(*buttons)[8] = GAMEPAD_BUTTON_DEFS;
-    Uint8 zl, zr, hat = 0;
+    Uint8 zl, zr;
     int i;
 
     if (data->ucNExtensionBytes < 11) {
@@ -1949,8 +1923,7 @@ static void HandleWiiUProButtonData(SDL_DriverWii_Context *ctx, SDL_Joystick *jo
     }
 
     // Buttons
-    PostPackedButtonData(ctx->timestamp, joystick, &hat, buttons, data->rgucExtension + 8, 3, false, true);
-    SDL_SendJoystickHat(ctx->timestamp, joystick, 0, hat);
+    PostPackedButtonData(ctx->timestamp, joystick, buttons, data->rgucExtension + 8, 3, false, true);
 
     // D-pad as a hat, from the extension's active-low D-pad bits
     PostDpadHat(ctx->timestamp, joystick,
@@ -1975,7 +1948,7 @@ static void HandleWiiUProButtonData(SDL_DriverWii_Context *ctx, SDL_Joystick *jo
     UpdatePowerLevelWiiU(joystick, data->rgucExtension[10]);
 }
 
-static void HandleGamepadControllerButtonData(SDL_DriverWii_Context *ctx, SDL_Joystick *joystick, Uint8 *hat, const WiiButtonData *data)
+static void HandleGamepadControllerButtonData(SDL_DriverWii_Context *ctx, SDL_Joystick *joystick, const WiiButtonData *data)
 {
     Uint8 lx, ly, rx, ry, zl, zr;
 
@@ -2025,7 +1998,7 @@ static void HandleGamepadControllerButtonData(SDL_DriverWii_Context *ctx, SDL_Jo
     PostStickCalibrated(ctx->timestamp, joystick, &ctx->m_StickCalibrationData[3], SDL_GAMEPAD_AXIS_RIGHTY, ry);
 }
 
-static void HandleWiiRemoteButtonData(SDL_DriverWii_Context *ctx, SDL_Joystick *joystick, Uint8 *hat, const WiiButtonData *data)
+static void HandleWiiRemoteButtonData(SDL_DriverWii_Context *ctx, SDL_Joystick *joystick, const WiiButtonData *data)
 {
     static const Uint8 buttons[2][8] = {
         {
@@ -2050,11 +2023,11 @@ static void HandleWiiRemoteButtonData(SDL_DriverWii_Context *ctx, SDL_Joystick *
         }
     };
     if (data->hasBaseButtons) {
-        PostPackedButtonData(ctx->timestamp, joystick, hat, buttons, data->rgucBaseButtons, 2, true, false);
+        PostPackedButtonData(ctx->timestamp, joystick, buttons, data->rgucBaseButtons, 2, true, false);
     }
 }
 
-static void HandleWiiRemoteButtonDataAsMainController(SDL_DriverWii_Context *ctx, SDL_Joystick *joystick, Uint8 *hat, const WiiButtonData *data)
+static void HandleWiiRemoteButtonDataAsMainController(SDL_DriverWii_Context *ctx, SDL_Joystick *joystick, const WiiButtonData *data)
 {
     /* Wii remote maps really badly to a normal controller
      * Mapped 1 and 2 as X and Y
@@ -2349,7 +2322,7 @@ static void HandleButtonData(SDL_DriverWii_Context *ctx, SDL_Joystick *joystick,
         HandleNunchuckButtonData(ctx, joystick, data);
         SDL_FALLTHROUGH;
     case k_eWiiExtensionControllerType_None:
-        HandleWiiRemoteButtonDataAsMainController(ctx, joystick, &hat, data);
+        HandleWiiRemoteButtonDataAsMainController(ctx, joystick, data);
         break;
     case k_eWiiExtensionControllerType_Gamepad:
         HandleWiiRemoteButtonData(ctx, joystick, data);
@@ -2359,7 +2332,6 @@ static void HandleButtonData(SDL_DriverWii_Context *ctx, SDL_Joystick *joystick,
         HandleWiiRemoteButtonData(ctx, joystick, data);
         break;
     }
-    SDL_SendJoystickHat(ctx->timestamp, joystick, 0, hat);
     HandleWiiRemoteAccelData(ctx, joystick, data);
 }
 
