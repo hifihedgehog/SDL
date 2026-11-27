@@ -53,10 +53,22 @@ typedef struct Fixture {
     SDL_GUID synthetic_guid;
 } Fixture;
 
+/* Since upstream f96e02d6de, SDL queues joystick and gamepad events under the
+ * joystick lock and pushes them into the event queue at the end of an update
+ * (SDL_DispatchJoystickEvents in RunJoystickUpdates). Every check of the event
+ * stream therefore updates first. The virtual driver sends state of its own
+ * only after an SDL_SetJoystickVirtual* call, so an update after one that was
+ * already applied adds no event. */
+static void FlushJoystickEvents(void)
+{
+    SDL_UpdateJoysticks();
+}
+
 static void DrainEvents(void)
 {
     SDL_Event events[64];
     int count, total = 0;
+    FlushJoystickEvents();
     while ((count = SDL_PeepEvents(events, 64, SDL_GETEVENT, SDL_EVENT_FIRST, SDL_EVENT_LAST)) > 0) {
         total += count;
         REQUIRE(total < 8192);
@@ -273,6 +285,9 @@ static void InputAndEventOrder(void)
         for (int i = 0; i < 5; ++i) SDL_SendJoystickButton(SDL_GetTicksNS(), fixture.joysticks[0], raw[i], down != 0);
     }
     SDL_UnlockJoysticks();
+    // The virtual buttons were applied by the updates above, so this update
+    // only pushes the twenty queued events
+    FlushJoystickEvents();
     {
         SDL_Event events[64];
         int count = SDL_PeepEvents(events, 64, SDL_GETEVENT, SDL_EVENT_FIRST, SDL_EVENT_LAST);
@@ -306,6 +321,7 @@ static void NoAcquisitionRemapEvents(void)
 {
     SDL_Event events[64];
     int count, total = 0;
+    FlushJoystickEvents();
     while ((count = SDL_PeepEvents(events, 64, SDL_GETEVENT, SDL_EVENT_FIRST, SDL_EVENT_LAST)) > 0) {
         total += count;
         REQUIRE(total < 8192);

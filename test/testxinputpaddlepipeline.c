@@ -50,10 +50,22 @@ static const SDL_GamepadButton mapped_by_bit[4] = {
     SDL_GAMEPAD_BUTTON_LEFT_PADDLE1, SDL_GAMEPAD_BUTTON_LEFT_PADDLE2
 };
 
+/* Since upstream f96e02d6de, SDL queues joystick and gamepad events under the
+ * joystick lock and pushes them into the event queue at the end of an update
+ * (SDL_DispatchJoystickEvents in RunJoystickUpdates), so each read of the event
+ * stream updates first. The virtual driver sends state of its own only after an
+ * SDL_SetJoystickVirtual* call, and this test makes none, so the update adds no
+ * event: every event read is one this bridge sent. */
+static void FlushJoystickEvents(void)
+{
+    SDL_UpdateJoysticks();
+}
+
 static int ClearEvents(void)
 {
     SDL_Event events[64];
     int count, total = 0;
+    FlushJoystickEvents();
     while ((count = SDL_PeepEvents(events, 64, SDL_GETEVENT, SDL_EVENT_FIRST, SDL_EVENT_LAST)) > 0) {
         total += count;
         CORE_CHECK(total < 8192);
@@ -85,7 +97,7 @@ static int CheckState(PipelineFixture *fixture, unsigned mask, bool a)
     return 1;
 }
 
-/* Inspect the actual event stream. Do not pump the virtual driver here. */
+/* Inspect the actual event stream, after the update that pushes it */
 static int CheckEvents(PipelineFixture *fixture, unsigned old_mask, unsigned mask,
                        bool old_a, bool a, bool face_only)
 {
@@ -95,6 +107,7 @@ static int CheckEvents(PipelineFixture *fixture, unsigned old_mask, unsigned mas
     int changes = 0, seen = 0, count, total = 0;
     unsigned raw_down = 0, raw_up = 0, mapped_down = 0, mapped_up = 0;
     SDL_Event events[64];
+    FlushJoystickEvents();
     if (face_only) {
         if (old_a != a) {
             raw[0] = 0;
