@@ -127,6 +127,7 @@ typedef struct
     Uint16 vendor_id;
     Uint16 product_id;
     Uint16 firmware_version;
+    bool driver_active;
     SDL_XboxOneInitState init_state;
     Uint64 start_time;
     Uint8 sequence;
