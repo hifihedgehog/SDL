@@ -168,7 +168,6 @@ int main(void)
 
     /* The data the XInput driver's open leaves for a keyboard on user 0 */
     SDL_zero(hwdata);
-    hwdata.bXInputDevice = true;
     hwdata.userid = 0;
     hwdata.rb3pro_variant = SDL_RB3Pro_VariantForXInputSubtype(SDL_RB3PRO_XINPUT_SUBTYPE_KEYBOARD);
     REQUIRE(hwdata.rb3pro_variant == SDL_RB3PRO_KEYBOARD);
