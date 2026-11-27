@@ -1,2 +1,2 @@
 https://github.com/mdqinc/SDL_GameControllerDB
-c6d6e7ecca57ff106ef63350da3cc03728d88a5f
+01af257a606ebec9b932f274129c383873bbda67

@@ -32,7 +32,12 @@
    A Windows row is kept when
    - its GUID is the USB form 03000000vvvv0000pppp000000000000 with a nonzero
      vendor and product,
-   - SDL_gamepad_db.h maps that vendor and product on no platform,
+   - SDL_gamepad_db.h maps that vendor and product in no part a Windows
+     build compiles: its SDL_JOYSTICK_XINPUT and SDL_JOYSTICK_DINPUT sections
+     and any row outside every section. A device SDL maps only on another
+     platform keeps its row, since a Windows build has no mapping for it
+     (hifihedgehog/SDL#53). db_sections below names every section macro, and
+     a macro it does not know stops the run,
    - controller_list.h does not list it,
    - no HIDAPI driver supports it on any of the interfaces
      HIDAPI_IsDeviceSupportedByAnyDriver asks about, whether or not a hint
@@ -247,25 +252,198 @@ static bool PairSetHas(const PairSet *set, Uint16 vendor, Uint16 product)
     return set->count && bsearch(&key, set->pairs, set->count, sizeof(*set->pairs), ComparePairs) != NULL;
 }
 
-/* Every quoted GUID in a C source, with comments skipped. The standard
-   vendor and product form of each is decoded by SDL's own function, the one
-   gamepad mapping lookups use. */
-static bool CollectMappedPairs(const char *text, size_t length, PairSet *set)
+/* The sections of SDL_gamepad_db.h, by the macro each tests, and whether a
+   Windows build compiles it. The Windows build's SDL_build_config.h defines
+   SDL_JOYSTICK_XINPUT and SDL_JOYSTICK_DINPUT and none of the others, and
+   community-mappings-config.py checks that the static library this program
+   links has the same joystick defines. */
+static const struct
+{
+    const char *macro;
+    bool windows;
+} db_sections[] = {
+    { "SDL_JOYSTICK_XINPUT", true },
+    { "SDL_JOYSTICK_DINPUT", true },
+    { "SDL_JOYSTICK_PRIVATE", false },
+    { "SDL_PLATFORM_MACOS", false },
+    { "SDL_JOYSTICK_LINUX", false },
+    { "SDL_PLATFORM_OPENBSD", false },
+    { "SDL_PLATFORM_ANDROID", false },
+    { "SDL_JOYSTICK_MFI", false },
+    { "SDL_JOYSTICK_EMSCRIPTEN", false },
+    { "SDL_JOYSTICK_PS2", false },
+    { "SDL_JOYSTICK_PSP", false },
+    { "SDL_JOYSTICK_VITA", false },
+    { "SDL_JOYSTICK_N3DS", false },
+};
+
+static size_t SkipBlanks(const char *text, size_t i, size_t end)
+{
+    while (i < end && (text[i] == ' ' || text[i] == '\t' || text[i] == '\r')) {
+        ++i;
+    }
+    return i;
+}
+
+static size_t ReadWord(const char *text, size_t i, size_t end, char *word, size_t size)
+{
+    size_t n = 0;
+
+    while (i < end && (SDL_isalnum((unsigned char)text[i]) || text[i] == '_')) {
+        if (n + 1 < size) {
+            word[n++] = text[i];
+        }
+        ++i;
+    }
+    word[n] = '\0';
+    return i;
+}
+
+/* Whether a Windows build compiles the section a macro opens, or -1 for a
+   macro this table does not know. */
+static int SectionIsWindows(const char *macro)
+{
+    size_t i;
+
+    for (i = 0; i < ARRAY_COUNT(db_sections); ++i) {
+        if (strcmp(db_sections[i].macro, macro) == 0) {
+            return db_sections[i].windows ? 1 : 0;
+        }
+    }
+    return -1;
+}
+
+/* Reads one directive, text[start..end) after its '#'. *depth and *windows
+   follow the sections: "#ifdef M" and "#if defined(M) || defined(N)" open
+   one, which a Windows build compiles when any of its macros is a Windows
+   one, "#endif" closes it, and "#include" changes nothing. Anything else, a
+   nested section or a macro db_sections does not know stops the run, so a
+   change upstream makes to the header's shape is read by a person first. */
+static bool ReadDirective(const char *text, size_t start, size_t end, const char *path, unsigned int line,
+                          int *depth, bool *windows)
+{
+    char word[64];
+    size_t i = ReadWord(text, SkipBlanks(text, start, end), end, word, sizeof(word));
+
+    if (strcmp(word, "include") == 0) {
+        return true;
+    }
+    if (strcmp(word, "endif") == 0) {
+        if (*depth == 0) {
+            fprintf(stderr, "%s:%u: #endif without a section\n", path, line);
+            return false;
+        }
+        --*depth;
+        *windows = false;
+        return true;
+    }
+    if (strcmp(word, "ifdef") == 0 || strcmp(word, "if") == 0) {
+        const bool ifdef = (strcmp(word, "ifdef") == 0);
+        bool any = false, compiled = false;
+
+        if (*depth != 0) {
+            fprintf(stderr, "%s:%u: a section inside a section, which this generator does not read\n", path, line);
+            return false;
+        }
+        for (;;) {
+            int known;
+
+            i = SkipBlanks(text, i, end);
+            if (!ifdef) {
+                bool parenthesis;
+
+                i = ReadWord(text, i, end, word, sizeof(word));
+                if (strcmp(word, "defined") != 0) {
+                    break;
+                }
+                i = SkipBlanks(text, i, end);
+                parenthesis = (i < end && text[i] == '(');
+                if (parenthesis) {
+                    i = SkipBlanks(text, i + 1, end);
+                }
+                i = ReadWord(text, i, end, word, sizeof(word));
+                i = SkipBlanks(text, i, end);
+                if (parenthesis) {
+                    if (i >= end || text[i] != ')') {
+                        break;
+                    }
+                    i = SkipBlanks(text, i + 1, end);
+                }
+            } else {
+                i = SkipBlanks(text, ReadWord(text, i, end, word, sizeof(word)), end);
+            }
+            known = SectionIsWindows(word);
+            if (known < 0) {
+                fprintf(stderr, "%s:%u: section macro %s is not in db_sections. Add it with whether a Windows build compiles it.\n",
+                        path, line, word[0] ? word : "(none)");
+                return false;
+            }
+            any = true;
+            compiled = compiled || known == 1;
+            if (i == end) {
+                *depth = 1;
+                *windows = compiled;
+                return true;
+            }
+            if (ifdef || i + 1 >= end || text[i] != '|' || text[i + 1] != '|') {
+                break;
+            }
+            i += 2;
+        }
+        fprintf(stderr, "%s:%u: a condition this generator does not read%s\n", path, line,
+                any ? " (only defined() joined by ||)" : "");
+        return false;
+    }
+    fprintf(stderr, "%s:%u: #%s, which this generator does not read\n", path, line, word);
+    return false;
+}
+
+/* Every quoted GUID in the parts of SDL_gamepad_db.h a Windows build
+   compiles: its Windows sections and anything outside every section.
+   Comments are skipped. The standard vendor and product form of each GUID is
+   decoded by SDL's own function, the one gamepad mapping lookups use. */
+static bool CollectMappedPairs(const char *text, size_t length, const char *path, PairSet *set)
 {
     size_t i = 0;
+    unsigned int line = 1;
+    bool line_start = true;
+    int depth = 0;
+    bool windows = false;
 
     while (i < length) {
-        if (text[i] == '/' && i + 1 < length && text[i + 1] == '/') {
+        if (text[i] == '\n') {
+            ++line;
+            line_start = true;
+            ++i;
+        } else if (text[i] == ' ' || text[i] == '\t' || text[i] == '\r') {
+            ++i;
+        } else if (text[i] == '#' && line_start) {
+            const size_t start = ++i;
+
+            while (i < length && text[i] != '\n') {
+                if (text[i] == '\\' || (text[i] == '/' && i + 1 < length && (text[i + 1] == '/' || text[i + 1] == '*'))) {
+                    fprintf(stderr, "%s:%u: a directive with a comment or a continued line, which this generator does not read\n", path, line);
+                    return false;
+                }
+                ++i;
+            }
+            if (!ReadDirective(text, start, i, path, line, &depth, &windows)) {
+                return false;
+            }
+        } else if (text[i] == '/' && i + 1 < length && text[i + 1] == '/') {
             while (i < length && text[i] != '\n') {
                 ++i;
             }
         } else if (text[i] == '/' && i + 1 < length && text[i + 1] == '*') {
+            /* A comment stands for a blank, so a directive can still follow it */
             i += 2;
             while (i + 1 < length && !(text[i] == '*' && text[i + 1] == '/')) {
+                line += (text[i] == '\n');
                 ++i;
             }
             i += 2;
         } else if (text[i] == '\'') {
+            line_start = false;
             ++i;
             while (i < length && text[i] != '\'') {
                 i += (text[i] == '\\') ? 2 : 1;
@@ -276,6 +454,7 @@ static bool CollectMappedPairs(const char *text, size_t length, PairSet *set)
             size_t j;
             bool guid = true;
 
+            line_start = false;
             while (i < length && text[i] != '"') {
                 i += (text[i] == '\\') ? 2 : 1;
             }
@@ -287,7 +466,7 @@ static bool CollectMappedPairs(const char *text, size_t length, PairSet *set)
                     guid = false;
                 }
             }
-            if (guid) {
+            if (guid && (depth == 0 || windows)) {
                 char string[33];
                 Uint16 vendor = 0, product = 0;
 
@@ -295,13 +474,19 @@ static bool CollectMappedPairs(const char *text, size_t length, PairSet *set)
                 string[32] = '\0';
                 SDL_GetJoystickGUIDInfo(SDL_StringToGUID(string), &vendor, &product, NULL, NULL);
                 if (vendor && product && !PairSetAdd(set, vendor, product)) {
+                    fprintf(stderr, "Out of memory\n");
                     return false;
                 }
             }
             ++i;
         } else {
+            line_start = false;
             ++i;
         }
+    }
+    if (depth != 0) {
+        fprintf(stderr, "%s: a section is not closed\n", path);
+        return false;
     }
     PairSetSort(set);
     return true;
@@ -539,7 +724,10 @@ int main(int argc, char *argv[])
         goto done;
     }
 
-    if (!CollectMappedPairs(mappings, mappings_length, &mapped) || !CollectListedPairs(&listed)) {
+    if (!CollectMappedPairs(mappings, mappings_length, mappings_path, &mapped)) {
+        goto done;
+    }
+    if (!CollectListedPairs(&listed)) {
         fprintf(stderr, "Out of memory\n");
         goto done;
     }
@@ -613,7 +801,7 @@ int main(int argc, char *argv[])
 
         if (PairSetHas(&mapped, vendor, product)) {
             ++counts.mapped;
-            reason = "mapped in SDL_gamepad_db.h";
+            reason = "mapped on Windows by SDL_gamepad_db.h";
         } else if (PairSetHas(&listed, vendor, product)) {
             ++counts.listed;
             reason = "listed in controller_list.h";
@@ -715,7 +903,7 @@ int main(int argc, char *argv[])
     TextAppendString(&out, "   License: zlib, in build-scripts/gamecontrollerdb/LICENSE.txt\n\n");
     SDL_snprintf(line, sizeof(line),
                  "   Windows rows: %u. In the USB form with a vendor and product: %u.\n"
-                 "   Left out because SDL_gamepad_db.h maps the device on some platform: %u,\n"
+                 "   Left out because SDL_gamepad_db.h maps the device on Windows: %u,\n"
                  "   because controller_list.h lists it: %u, because a HIDAPI driver\n"
                  "   supports it: %u, because SDL types it as a flight stick or a wheel: %u,\n"
                  "   because it is vJoy's shared ID: %u. Kept: %u.\n"
