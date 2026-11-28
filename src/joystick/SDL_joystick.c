@@ -26,6 +26,7 @@
 #include "../SDL_hints_c.h"
 #include "SDL_gamepad_c.h"
 #include "SDL_joystick_c.h"
+#include "SDL_joystick_locked_c.h"
 #include "SDL_steam_virtual_gamepad.h"
 
 #include "../events/SDL_events_c.h"
@@ -2757,12 +2758,7 @@ Sint16 SDL_GetJoystickAxis(SDL_Joystick *joystick, int axis)
     {
         CHECK_JOYSTICK_MAGIC(joystick, 0);
 
-        if (axis < joystick->naxes) {
-            state = joystick->axes[axis].value;
-        } else {
-            SDL_SetError("Joystick only has %d axes", joystick->naxes);
-            state = 0;
-        }
+        state = SDL_GetJoystickAxis_Locked(joystick, axis);
     }
     SDL_UnlockJoysticks();
 
@@ -2806,12 +2802,7 @@ Uint8 SDL_GetJoystickHat(SDL_Joystick *joystick, int hat)
     {
         CHECK_JOYSTICK_MAGIC(joystick, 0);
 
-        if (hat < joystick->nhats) {
-            state = joystick->hats[hat];
-        } else {
-            SDL_SetError("Joystick only has %d hats", joystick->nhats);
-            state = 0;
-        }
+        state = SDL_GetJoystickHat_Locked(joystick, hat);
     }
     SDL_UnlockJoysticks();
 
@@ -2859,11 +2850,7 @@ bool SDL_GetJoystickButton(SDL_Joystick *joystick, int button)
     {
         CHECK_JOYSTICK_MAGIC(joystick, false);
 
-        if (button < joystick->nbuttons) {
-            down = joystick->buttons[button];
-        } else {
-            SDL_SetError("Joystick only has %d buttons", joystick->nbuttons);
-        }
+        down = SDL_GetJoystickButton_Locked(joystick, button);
     }
     SDL_UnlockJoysticks();
 

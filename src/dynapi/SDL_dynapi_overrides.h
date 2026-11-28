@@ -1356,3 +1356,4 @@
 #define SDL_SetWindowMousePassthrough SDL_SetWindowMousePassthrough_REAL
 #define SDL_GetGamepadNfcTagUid SDL_GetGamepadNfcTagUid_REAL
 #define SDL_ICadeProcessRawKeyboard SDL_ICadeProcessRawKeyboard_REAL
+#define SDL_GetGamepadSnapshot SDL_GetGamepadSnapshot_REAL

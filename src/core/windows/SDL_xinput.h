@@ -309,6 +309,22 @@ typedef struct
 typedef DWORD(WINAPI *XInputGetStateExtended_t)(
     DWORD userIndex, SDL_XINPUT_STATE_EXTENDED_V1 *state);
 
+// OpenXInput's state, as XInputGetStateEx returns it, with the system
+// buttons of the same reply, from one gamepad state request where the two
+// calls make two (hifihedgehog/SDL#58). Resolved by name.
+// systemButtonsValid is 0, with the buttons zeroed, when OpenXInput forwards
+// the state to another XInput, where XInputGetSystemButtons fails.
+typedef struct
+{
+    DWORD cbSize;
+    XINPUT_STATE state; // As XInputGetStateEx returns it
+    DWORD systemButtonsValid;
+    XINPUT_SYSTEM_BUTTONS systemButtons;
+} SDL_XINPUT_STATE_SYSTEM_V1;
+
+typedef DWORD(WINAPI *XInputGetStateSystem_t)(
+    DWORD userIndex, SDL_XINPUT_STATE_SYSTEM_V1 *state);
+
 extern bool WIN_LoadXInputDLL(void);
 extern void WIN_UnloadXInputDLL(void);
 
@@ -320,6 +336,7 @@ extern XInputGetBatteryInformation_t SDL_XInputGetBatteryInformation;
 extern XInputGetSystemButtons_t SDL_XInputGetSystemButtons;
 extern XInputGetDeviceIdentity_t SDL_XInputGetDeviceIdentity;
 extern XInputGetStateExtended_t SDL_XInputGetStateExtended;
+extern XInputGetStateSystem_t SDL_XInputGetStateSystem;
 
 // Ends C function definitions when using C++
 #ifdef __cplusplus

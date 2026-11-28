@@ -186,7 +186,12 @@ set_tests_properties(xinput-paddles.mapping-empty PROPERTIES
 # XInput driver update against fake XInput function pointers.
 paddle_test(ghlmapping "${PADDLE_TESTS}/testghlmapping.c")
 paddle_test(rb3proxinput "${PADDLE_TESTS}/testrb3proxinput.c")
-foreach(target testxinputpaddleghlmapping testxinputpaddlerb3proxinput)
+# hifihedgehog/SDL#58. The state and system buttons test runs the XInput
+# driver update the same way, and the snapshot test uses only SDL's API.
+paddle_test(statesystem "${PADDLE_TESTS}/testxinputstatesystem.c")
+paddle_test(gamepadsnapshot "${PADDLE_TESTS}/testgamepadsnapshot.c")
+foreach(target testxinputpaddleghlmapping testxinputpaddlerb3proxinput
+        testxinputpaddlestatesystem testxinputpaddlegamepadsnapshot)
     target_compile_definitions(${target} PRIVATE USING_GENERATED_CONFIG_H SDL_STATIC_LIB)
     target_include_directories(${target} PRIVATE
         "${PADDLE_SDL_ROOT}/src"
