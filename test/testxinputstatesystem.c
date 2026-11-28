@@ -39,9 +39,16 @@
    C1. Over 2.2 s of updates with the battery unchanged, both post the same
        power state. A queries the battery on every update, and B at most once
        a second, its due times at least a second apart.
-   C2. A battery change posts on A at the next packet change, and on B at the
-       first update after its due time, which is at most a second away.
-   C3. A failed battery query reads as no battery on both. */
+   C2. A battery change posts on A at its next update, which reads the
+       battery, and on B at the first update after its due time, which is at
+       most a second away.
+   C3. A failed battery query reads as no battery on both.
+   C4. A level that changes while the pad sends no input posts on B at the
+       first update after its due time, with the packet number standing
+       (hifihedgehog/SDL#61). It used to wait for the next packet.
+   C5. A pad whose packet number stays 0, so that no input state ever posts,
+       still posts its battery reading, also when it equals the reading the
+       open kept without posting. */
 
 #define SDL_MAIN_HANDLED
 #include "SDL_internal.h"
@@ -467,6 +474,70 @@ static void TestBattery(void)
     CHECK(SDL_GetJoystickPowerInfo(joystick_b, &percent) == SDL_POWERSTATE_UNKNOWN);
     CHECK(percent == -1);
     fake_battery_result = ERROR_SUCCESS;
+
+    step = "C4 a change while the pad sends no input";
+    fake_battery.BatteryType = BATTERY_TYPE_NIMH;
+    fake_battery.BatteryLevel = BATTERY_LEVEL_MEDIUM;
+    hwdata_b.battery_due = 0;
+    ++packet;
+    SetReply(packet, packet);
+    Step();
+    CHECK(SDL_GetJoystickPowerInfo(joystick_b, &percent) == SDL_POWERSTATE_ON_BATTERY);
+    CHECK(percent == 70);
+    /* From here the packet number stands, so no input state posts. Before
+       hifihedgehog/SDL#61 the new level then waited for the next packet. */
+    fake_battery.BatteryLevel = BATTERY_LEVEL_LOW;
+    now = SDL_GetTicks();
+    due = hwdata_b.battery_due;
+    CHECK(due <= now + 1000);
+    for (;;) {
+        const Uint64 before = SDL_GetTicks();
+        int percent_b;
+
+        Step();
+        SDL_GetJoystickPowerInfo(joystick_b, &percent_b);
+        if (before >= due) {
+            // This update ran at or after the due time, so it read and posted the change
+            CHECK(percent_b == 40);
+            break;
+        }
+        if (SDL_GetTicks() < due) {
+            CHECK(percent_b == 70);
+        }
+        if (percent_b == 40) {
+            break;
+        }
+        if (SDL_GetTicks() - now > 3000) {
+            ++failures;
+            printf("FAIL step=%s: the change did not post within 3 s\n", step);
+            break;
+        }
+        SDL_DelayPrecise(SDL_NS_PER_MS / 2);
+    }
+    CHECK(hwdata_b.dwPacketNumber == packet);
+    // A reads the battery on every update, so its first update posted the change
+    CHECK(SDL_GetJoystickPowerInfo(joystick_a, &percent) == SDL_POWERSTATE_ON_BATTERY);
+    CHECK(percent == 40);
+    Compare();
+
+    step = "C5 a pad whose packet number never moves";
+    {
+        const Sint16 lx = SDL_GetJoystickAxis(joystick_b, 0);
+
+        /* Packet number 0 posts no input state at all. The driver's open
+           keeps its first reading without posting it, as set here, so the
+           update's first reading must post although it equals the kept one. */
+        SetReply(0, 77);
+        fake_battery.BatteryLevel = BATTERY_LEVEL_FULL;
+        hwdata_a.battery_level = BATTERY_LEVEL_FULL;
+        hwdata_b.battery_level = BATTERY_LEVEL_FULL;
+        hwdata_b.battery_due = 0;
+        Step();
+        CHECK(SDL_GetJoystickAxis(joystick_b, 0) == lx);
+        CHECK(SDL_GetJoystickPowerInfo(joystick_b, &percent) == SDL_POWERSTATE_ON_BATTERY);
+        CHECK(percent == 100);
+        Compare();
+    }
 }
 
 static SDL_Joystick *OpenVirtual(int naxes, int nbuttons, Uint16 product, SDL_JoystickID *id)

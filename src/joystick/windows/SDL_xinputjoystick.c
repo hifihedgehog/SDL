@@ -484,6 +484,7 @@ static void XINPUT_JoystickUpdate(SDL_Joystick *joystick)
     const BYTE *extra = NULL;
     bool share_read = false;
     bool share_down = false;
+    bool battery_read = false;
     Uint64 now;
 
     if (!XINPUTGETSTATE) {
@@ -525,14 +526,21 @@ static void XINPUT_JoystickUpdate(SDL_Joystick *joystick)
     }
 
     /* The battery query is a device ioctl, so the update takes a new reading at
-       most once a second and posts the last one where it posted each
-       (hifihedgehog/SDL#58) */
+       most once a second (hifihedgehog/SDL#58). The last reading posts with
+       each input packet, as before, and a new reading also posts at once,
+       whatever the packet number, so a level that changes while the pad sends
+       no input still reaches SDL within a second. SDL_SendJoystickPowerInfo
+       drops a reading equal to the one it last posted (hifihedgehog/SDL#61). */
     now = SDL_GetTicks();
     if (now >= joystick->hwdata->battery_due) {
         ReadXInputJoystickBattery(joystick, now);
+        battery_read = true;
     }
     XBatteryInformation.BatteryType = joystick->hwdata->battery_type;
     XBatteryInformation.BatteryLevel = joystick->hwdata->battery_level;
+    if (battery_read) {
+        UpdateXInputJoystickBatteryInformation(joystick, &XBatteryInformation);
+    }
 
 #if defined(SDL_PLATFORM_XBOXONE) || defined(SDL_PLATFORM_XBOXSERIES)
     // XInputOnGameInput doesn't ever change dwPacketNumber, so have to just update every frame
