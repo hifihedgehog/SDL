@@ -45,12 +45,48 @@
       tried again after the switch on Bluetooth, never on USB.
    9. A controller from another vendor gets no read of report 0x20, as init
       reads it only from Sony controllers.
-   10. A controller left in simple mode gets no feature request. */
+   10. A controller left in simple mode gets no feature request.
+   11. L2 and R2, hifihedgehog/SDL#62, in the simple report, the USB report
+       and the Bluetooth report 0x31. A trigger whose bit comes one report
+       before its byte leaves 0 posts no full press, and a trigger that
+       sends only its bit is a full press from its second report, on L2 and
+       R2 in both roles, the roles swapped after a new open. A Bluetooth
+       controller keeps each trigger's kind from simple to enhanced reports.
+       A hold no report decides turns digital after 50 ms of the fake clock.
+       Every report checks what the driver posted on each trigger. */
 
 #define SDL_MAIN_HANDLED
 #include "testfirmwarefake.h"
 
+/* What the driver posts on L2 and R2, recorded before SDL's own checks */
+static void Trigger_SendJoystickAxis(Uint64 timestamp, SDL_Joystick *stick, Uint8 axis, Sint16 value);
+#undef SDL_SendJoystickAxis
+#define SDL_SendJoystickAxis Trigger_SendJoystickAxis
+
 #include "../src/joystick/hidapi/SDL_hidapi_ps5.c"
+
+#undef SDL_SendJoystickAxis
+
+static struct
+{
+    int posts;
+    int full; /* Posts of a full press */
+    Sint16 last;
+} trigger_posts[2];
+
+static void Trigger_SendJoystickAxis(Uint64 timestamp, SDL_Joystick *stick, Uint8 axis, Sint16 value)
+{
+    if (axis == SDL_GAMEPAD_AXIS_LEFT_TRIGGER || axis == SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) {
+        const int t = (axis == SDL_GAMEPAD_AXIS_LEFT_TRIGGER) ? 0 : 1;
+
+        ++trigger_posts[t].posts;
+        trigger_posts[t].last = value;
+        if (value == SDL_JOYSTICK_AXIS_MAX) {
+            ++trigger_posts[t].full;
+        }
+    }
+    SDL_SendJoystickAxis(timestamp, stick, axis, value);
+}
 
 #define SCRIPTED_VERSION 0x0630
 
@@ -564,6 +600,274 @@ static void TestSimpleForever(void)
     Fake_FreeDevice();
 }
 
+/* 11: L2 and R2 (hifihedgehog/SDL#62) */
+#define L2_BIT 0x04
+#define R2_BIT 0x08
+#define TRIGGER_HELD   100000 /* What a trigger posts in a report that holds it: nothing */
+#define TRIGGER_REST   SDL_JOYSTICK_AXIS_MIN
+#define TRIGGER_FULL   SDL_JOYSTICK_AXIS_MAX
+
+static Sint16 AxisFor(Uint8 raw)
+{
+    return (Sint16)((int)raw * 257 - 32768);
+}
+
+/* The three report forms, with the trigger bits in the second button byte
+   and the trigger bytes where the driver's packet structures put them */
+static void QueueSimpleTriggers(Uint8 bits, Uint8 left, Uint8 right)
+{
+    Uint8 report[10];
+
+    SDL_zeroa(report);
+    report[0] = k_EPS5ReportIdState;
+    report[1] = 0x80;
+    report[2] = 0x80;
+    report[3] = 0x80;
+    report[4] = 0x80;
+    report[5] = 0x08; /* hat centered */
+    report[6] = bits;
+    report[8] = left;
+    report[9] = right;
+    Fake_Queue(report, sizeof(report));
+}
+
+static void QueueUsbTriggers(Uint8 bits, Uint8 left, Uint8 right)
+{
+    Uint8 report[64];
+
+    SDL_zeroa(report);
+    report[0] = k_EPS5ReportIdState;
+    report[1] = 0x80;
+    report[2] = 0x80;
+    report[3] = 0x80;
+    report[4] = 0x80;
+    report[5] = left;
+    report[6] = right;
+    report[8] = 0x08;
+    report[9] = bits;
+    Fake_Queue(report, sizeof(report));
+}
+
+static void QueueEnhancedTriggers(Uint8 bits, Uint8 left, Uint8 right)
+{
+    Uint8 report[78];
+
+    SDL_zeroa(report);
+    report[0] = k_EPS5ReportIdBluetoothState;
+    report[1] = 0x01; /* controller state, no microphone frame */
+    report[2] = 0x80;
+    report[3] = 0x80;
+    report[4] = 0x80;
+    report[5] = 0x80;
+    report[6] = left;
+    report[7] = right;
+    report[9] = 0x08;
+    report[10] = bits;
+    PutCrc(0xA1, report, sizeof(report));
+    Fake_Queue(report, sizeof(report));
+}
+
+static void (*queue_triggers)(Uint8 bits, Uint8 left, Uint8 right);
+
+/* Opens the joystick with the initial values SDL_OpenJoystick gives a HIDAPI
+   joystick's axes, the triggers at rest (SDL_joystick.c, SDL_OpenJoystick) */
+static bool OpenForTriggers(void)
+{
+    int i;
+
+    if (!Fake_OpenRecord()) {
+        CHECK(false, "the open failed: %s", SDL_GetError());
+        return false;
+    }
+    for (i = 0; i < fake_joystick->naxes && i < SDL_GAMEPAD_AXIS_COUNT; ++i) {
+        const Sint16 initial = (Sint16)((i == SDL_GAMEPAD_AXIS_LEFT_TRIGGER || i == SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) ? SDL_MIN_SINT16 : 0);
+
+        fake_joystick->axes[i].value = initial;
+        fake_joystick->axes[i].zero = initial;
+        fake_joystick->axes[i].initial_value = initial;
+        fake_joystick->axes[i].has_initial_value = true;
+    }
+    return true;
+}
+
+/* After one update, what trigger t posted since its count stood at before:
+   one post of expected, or nothing for TRIGGER_HELD. The joystick holds what SDL
+   took. */
+static void ExpectTrigger(const char *what, int t, int expected, int before)
+{
+    static const Uint8 axes[2] = { SDL_GAMEPAD_AXIS_LEFT_TRIGGER, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER };
+    const char *name = t ? "R2" : "L2";
+
+    if (expected == TRIGGER_HELD) {
+        CHECK(trigger_posts[t].posts == before, "%s: %s posted %d where it holds", what, name, trigger_posts[t].last);
+        return;
+    }
+    CHECK(trigger_posts[t].posts == before + 1 && trigger_posts[t].last == expected, "%s: %s posted %d times, the last %d, not %d once", what, name,
+          trigger_posts[t].posts - before, trigger_posts[t].last, expected);
+    CHECK(fake_joystick->axes[axes[t]].value == expected, "%s: the joystick's %s is %d, not %d", what, name,
+          fake_joystick->axes[axes[t]].value, expected);
+}
+
+/* One report in one update, and what each trigger posted for it */
+static void Step(const char *what, Uint8 bits, Uint8 left, Uint8 right, int expect_left, int expect_right)
+{
+    const int before_left = trigger_posts[0].posts;
+    const int before_right = trigger_posts[1].posts;
+
+    queue_triggers(bits, left, right);
+    Fake_UpdateDevice();
+    ExpectTrigger(what, 0, expect_left, before_left);
+    ExpectTrigger(what, 1, expect_right, before_right);
+}
+
+/* Which trigger plays the analog one in RunKinds, and which the digital */
+static bool analog_left;
+
+static void StepKinds(const char *what, bool a_bit, Uint8 a_byte, bool d_bit, Uint8 d_byte, int expect_a, int expect_d)
+{
+    const Uint8 a_mask = analog_left ? L2_BIT : R2_BIT;
+    const Uint8 d_mask = analog_left ? R2_BIT : L2_BIT;
+    const Uint8 bits = (Uint8)((a_bit ? a_mask : 0) | (d_bit ? d_mask : 0));
+
+    if (analog_left) {
+        Step(what, bits, a_byte, d_byte, expect_a, expect_d);
+    } else {
+        Step(what, bits, d_byte, a_byte, expect_d, expect_a);
+    }
+}
+
+/* Both roles at once, as in the PS4 driver's test. The analog trigger sets
+   its bit a report before its byte leaves 0, and the digital trigger sends
+   only its bit. */
+static void RunKinds(void)
+{
+    const int a = analog_left ? 0 : 1;
+    const int d = 1 - a;
+    const int full_a = trigger_posts[a].full;
+    const int full_d = trigger_posts[d].full;
+
+    StepKinds("the analog trigger's bit before its byte", true, 0, false, 0, TRIGGER_HELD, TRIGGER_REST);
+    StepKinds("its byte leaves 0, the other's bit alone", true, 40, true, 0, AxisFor(40), TRIGGER_HELD);
+    StepKinds("the other's bit alone again", true, 90, true, 0, AxisFor(90), TRIGGER_FULL);
+    StepKinds("both released", false, 0, false, 0, TRIGGER_REST, TRIGGER_REST);
+    StepKinds("both bits with both bytes at 0", true, 0, true, 0, TRIGGER_REST, TRIGGER_FULL);
+    StepKinds("the analog trigger's byte, the other released", true, 60, false, 0, AxisFor(60), TRIGGER_REST);
+    StepKinds("the digital trigger sends a byte", false, 0, true, 70, TRIGGER_REST, AxisFor(70));
+    StepKinds("then its bit with its byte at 0", false, 0, true, 0, TRIGGER_REST, TRIGGER_REST);
+    CHECK(trigger_posts[a].full == full_a, "the analog trigger posted %d full presses", trigger_posts[a].full - full_a);
+    CHECK(trigger_posts[d].full == full_d + 2, "the digital trigger posted %d full presses, not 2", trigger_posts[d].full - full_d);
+    CHECK(Ctx()->triggers[a].kind == SDL_PS_TRIGGER_ANALOG && Ctx()->triggers[d].kind == SDL_PS_TRIGGER_ANALOG,
+          "the triggers are kinds %d and %d, not both analog", Ctx()->triggers[a].kind, Ctx()->triggers[d].kind);
+}
+
+static void TestTriggerKinds(FirstReport first, const char *hint, void (*queue)(Uint8, Uint8, Uint8), const char *name)
+{
+    fake_scenario = name;
+    if (!StartPad(first, hint)) {
+        CHECK(false, "the pad did not start: %s", SDL_GetError());
+        Fake_FreeDevice();
+        return;
+    }
+    SDL_zeroa(trigger_posts);
+    queue_triggers = queue;
+    if (OpenForTriggers()) {
+        analog_left = true;
+        RunKinds();
+        /* The roles swap after a new open, which starts both triggers unknown */
+        Fake_CloseRecord();
+        if (OpenForTriggers()) {
+            analog_left = false;
+            RunKinds();
+        }
+    }
+    CHECK(fake_unexpected == 0, "%d unexpected requests", fake_unexpected);
+    Fake_FreeDevice();
+}
+
+static void TestTriggersAcrossModes(void)
+{
+    fake_scenario = "Bluetooth, the triggers' kinds kept from simple to enhanced reports";
+    if (!StartPad(FIRST_REPORT_SIMPLE, "auto")) {
+        CHECK(false, "the pad did not start: %s", SDL_GetError());
+        Fake_FreeDevice();
+        return;
+    }
+    SDL_zeroa(trigger_posts);
+    if (OpenForTriggers()) {
+        queue_triggers = QueueSimpleTriggers;
+        Step("L2's bit in a simple report", L2_BIT, 0, 0, TRIGGER_HELD, TRIGGER_REST);
+        Step("L2's byte, R2's bit", L2_BIT | R2_BIT, 40, 0, AxisFor(40), TRIGGER_HELD);
+        Step("R2's bit again", R2_BIT, 0, 0, TRIGGER_REST, TRIGGER_FULL);
+        Step("both released", 0, 0, 0, TRIGGER_REST, TRIGGER_REST);
+        CHECK(!Ctx()->enhanced_mode, "simple reports switched to enhanced mode");
+        /* In auto mode the first enhanced report switches the driver */
+        queue_triggers = QueueEnhancedTriggers;
+        Step("both bits in an enhanced report", L2_BIT | R2_BIT, 0, 0, TRIGGER_REST, TRIGGER_FULL);
+        CHECK(Ctx()->enhanced_mode, "the enhanced report left simple mode on");
+        Step("L2's byte, R2 released", L2_BIT, 70, 0, AxisFor(70), TRIGGER_REST);
+        Step("R2's bit", R2_BIT, 0, 0, TRIGGER_REST, TRIGGER_FULL);
+    }
+    CHECK(fake_unexpected == 0, "%d unexpected requests", fake_unexpected);
+    Fake_FreeDevice();
+}
+
+static void TestTriggerHoldBound(void)
+{
+    int before_left, before_right;
+
+    fake_scenario = "USB, a stick that reports only on a change";
+    if (!StartPad(FIRST_REPORT_USB, "auto")) {
+        CHECK(false, "the pad did not start: %s", SDL_GetError());
+        Fake_FreeDevice();
+        return;
+    }
+    SDL_zeroa(trigger_posts);
+    if (OpenForTriggers()) {
+        queue_triggers = QueueUsbTriggers;
+        Step("L2's bit", L2_BIT, 0, 0, TRIGGER_HELD, TRIGGER_REST);
+        fake_now += 20;
+        Step("R2's bit 20 ms later, L2's still", L2_BIT | R2_BIT, 0, 0, TRIGGER_FULL, TRIGGER_HELD);
+        before_left = trigger_posts[0].posts;
+        before_right = trigger_posts[1].posts;
+        /* The bound is 50 ms, written out so a change to it shows here */
+        fake_now += 49;
+        Fake_UpdateDevice();
+        CHECK(trigger_posts[1].posts == before_right, "49 ms into the hold R2 posted %d", trigger_posts[1].last);
+        fake_now += 1;
+        Fake_UpdateDevice();
+        ExpectTrigger("50 ms into the hold", 1, TRIGGER_FULL, before_right);
+        CHECK(trigger_posts[0].posts == before_left, "a digital L2 posted again with no report: %d", trigger_posts[0].last);
+        Step("both released", 0, 0, 0, TRIGGER_REST, TRIGGER_REST);
+        Step("both pressed again", L2_BIT | R2_BIT, 0, 0, TRIGGER_FULL, TRIGGER_FULL);
+    }
+    CHECK(fake_unexpected == 0, "%d unexpected requests", fake_unexpected);
+    Fake_FreeDevice();
+
+    /* An update reads every queued report before it ends a hold */
+    fake_scenario = "USB, a queued report read after the bound";
+    if (!StartPad(FIRST_REPORT_USB, "auto")) {
+        CHECK(false, "the pad did not start: %s", SDL_GetError());
+        Fake_FreeDevice();
+        return;
+    }
+    SDL_zeroa(trigger_posts);
+    if (OpenForTriggers()) {
+        int full;
+
+        queue_triggers = QueueUsbTriggers;
+        Step("L2's bit", L2_BIT, 0, 0, TRIGGER_HELD, TRIGGER_REST);
+        fake_now += 60;
+        before_left = trigger_posts[0].posts;
+        full = trigger_posts[0].full;
+        QueueUsbTriggers(L2_BIT, 40, 0);
+        Fake_UpdateDevice();
+        ExpectTrigger("its byte, read 60 ms later", 0, AxisFor(40), before_left);
+        CHECK(trigger_posts[0].full == full, "the hold posted a full press before the queued report");
+    }
+    CHECK(fake_unexpected == 0, "%d unexpected requests", fake_unexpected);
+    Fake_FreeDevice();
+}
+
 int main(int argc, char *argv[])
 {
     static const Uint8 check[] = "123456789";
@@ -593,6 +897,11 @@ int main(int argc, char *argv[])
     TestFailedInitRead();
     TestOtherVendor();
     TestSimpleForever();
+    TestTriggerKinds(FIRST_REPORT_SIMPLE, "0", QueueSimpleTriggers, "Bluetooth simple reports, L2 and R2");
+    TestTriggerKinds(FIRST_REPORT_USB, "auto", QueueUsbTriggers, "USB reports, L2 and R2");
+    TestTriggerKinds(FIRST_REPORT_ENHANCED, "1", QueueEnhancedTriggers, "Bluetooth report 0x31, L2 and R2");
+    TestTriggersAcrossModes();
+    TestTriggerHoldBound();
 
     SDL_Quit();
     return Fake_Finish("testps5firmware");
