@@ -48,6 +48,7 @@
 #include "../SDL_sysjoystick.h"
 #include "../usb_ids.h"
 #include "../../core/windows/SDL_windows.h"
+#include "SDL_forkdetect.h"
 #include "../ble/SDL_ble_session.h"
 #include "../ble/SDL_ble_devices.h"
 #include "../ble/SDL_ble_daydream_proto.h"
@@ -287,6 +288,9 @@ static bool blegatt_enabled[SDL_BLE_FAMILY_COUNT];
 static bool blegatt_pairing;
 static SDL_BLEHost blegatt_host;
 static BLEGATT_Connection *blegatt_new; /* From the listener, not yet taken by Detect */
+/* 1 while blegatt_new holds a connection, set and cleared with it and read
+   without the lock (hifihedgehog/SDL#57) */
+#define blegatt_new_pending (SDL_fork_detect.blegatt_new_pending)
 
 /* The joystick thread's */
 static bool blegatt_initialized;
@@ -294,7 +298,7 @@ static bool blegatt_transport; /* SDL_BLEGATT_Init has succeeded */
 static bool blegatt_listening;
 static bool blegatt_listened[SDL_BLE_FAMILY_COUNT]; /* The families the listener's filter branches were built for */
 static Uint64 blegatt_watcher_checked; /* When Detect last had the watcher checked */
-static SDL_AtomicInt blegatt_hints_changed;
+#define blegatt_hints_changed (SDL_fork_detect.blegatt_hints_changed)
 static BLEGATT_Connection *blegatt_connections;
 
 /* Counts for the log, never names: advertisements the listener got and
@@ -1031,6 +1035,7 @@ static void BLEGATT_Listener(const SDL_BLEAdvertisement *advertisement, void *us
                 for (tail = &blegatt_new; *tail; tail = &(*tail)->next) {
                 }
                 *tail = connection;
+                SDL_SetAtomicInt(&blegatt_new_pending, 1);
                 SDL_AddAtomicInt(&blegatt_connects, 1);
             } else {
                 /* No memory, mutex, event or thread for the connection. The
@@ -1191,9 +1196,16 @@ static void BLEGATT_TakeNewConnections(void)
 {
     BLEGATT_Connection *added, **tail;
 
+    /* With the flag at 0 blegatt_new is NULL, so the lock would find nothing
+       (hifihedgehog/SDL#57). A connection linked after this read sets the
+       flag, and the next update takes it. */
+    if (!SDL_GetAtomicInt(&blegatt_new_pending)) {
+        return;
+    }
     SDL_LockMutex(blegatt_lock);
     added = blegatt_new;
     blegatt_new = NULL;
+    SDL_SetAtomicInt(&blegatt_new_pending, 0);
     SDL_UnlockMutex(blegatt_lock);
     if (!added) {
         return;
@@ -1446,6 +1458,7 @@ static bool BLEGATT_JoystickInit(void)
     SDL_zeroa(blegatt_enabled);
     blegatt_pairing = false;
     blegatt_new = NULL;
+    SDL_SetAtomicInt(&blegatt_new_pending, 0);
     blegatt_accepting = true;
     SDL_UnlockMutex(blegatt_lock);
     /* Without WinRT the driver stays loaded and says so when a family turns on */
@@ -1458,10 +1471,12 @@ static bool BLEGATT_JoystickInit(void)
     SDL_AddHintCallback(SDL_HINT_JOYSTICK_BLE_PAIRING, BLEGATT_HintChanged, NULL);
     /* The callbacks run at once, so DetectDevices applies the hints first */
     SDL_SetAtomicInt(&blegatt_hints_changed, 1);
+    SDL_fork_detect.blegatt_due = 0;
     return true;
 }
 
-static void BLEGATT_JoystickDetectDevices(void)
+/* The body of DetectDevices as it was before hifihedgehog/SDL#57 */
+static void BLEGATT_DetectBody(void)
 {
     BLEGATT_Connection *connection;
 
@@ -1485,6 +1500,29 @@ static void BLEGATT_JoystickDetectDevices(void)
         }
     }
     BLEGATT_ReapConnections(false);
+}
+
+/* With no connection in the list, the body acts only on its two flags and
+   on the watcher check, and the list grows only inside the body, from
+   blegatt_new. So it runs on every update while a connection is listed,
+   when a flag is set, and when the watcher check is due, the same
+   comparison of SDL_GetTicks with blegatt_watcher_checked it makes
+   (hifihedgehog/SDL#57). */
+static void BLEGATT_JoystickDetectDevices(void)
+{
+    if (!SDL_GetAtomicInt(&blegatt_hints_changed) && !SDL_GetAtomicInt(&blegatt_new_pending) &&
+        !SDL_ForkDetect_Due(SDL_fork_detect.blegatt_due)) {
+        return;
+    }
+    ++SDL_fork_detect.runs[SDL_FORK_DETECT_BLEGATT];
+    BLEGATT_DetectBody();
+    if (blegatt_connections) {
+        SDL_fork_detect.blegatt_due = 0;
+    } else if (blegatt_initialized && blegatt_listening) {
+        SDL_fork_detect.blegatt_due = blegatt_watcher_checked + BLEGATT_WATCHER_CHECK_MS;
+    } else {
+        SDL_fork_detect.blegatt_due = SDL_FORK_DETECT_NEVER;
+    }
 }
 
 static void BLEGATT_SendControls(SDL_Joystick *joystick, struct joystick_hwdata *hwdata, const SDL_BLEControls *controls,

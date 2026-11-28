@@ -1305,6 +1305,81 @@ static void CheckPorts(void)
     CHECK(fake_unexpected == 0, "%d calls the fake did not expect", fake_unexpected);
 }
 
+/* 6: each fork driver's DetectDevices runs its body only when it has work
+   (hifihedgehog/SDL#57). The serial driver is this file's, the other five
+   are the static SDL's, all with their hints off. */
+static void TestDetectGate(void)
+{
+    Uint32 before[SDL_FORK_DETECT_DRIVER_COUNT];
+    Uint32 runs;
+    Uint64 start;
+    int i, d;
+
+    /* With ports listed, every update runs the serial body */
+    runs = SDL_fork_detect.runs[SDL_FORK_DETECT_SERIAL];
+    for (i = 0; i < 50; ++i) {
+        SDL_UpdateJoysticks();
+    }
+    CHECK(SDL_fork_detect.runs[SDL_FORK_DETECT_SERIAL] - runs == 50, "the serial body ran %u times in 50 updates with ports listed",
+          (unsigned int)(SDL_fork_detect.runs[SDL_FORK_DETECT_SERIAL] - runs));
+
+    /* The hint emptied: the ports stop and are reaped */
+    SDL_SetHintWithPriority(SDL_HINT_JOYSTICK_SERIAL, "", SDL_HINT_OVERRIDE);
+    start = SDL_GetTicks();
+    while (serial_ports && SDL_GetTicks() - start < TEST_PRESENT_MS) {
+        SDL_Delay(5);
+        SDL_UpdateJoysticks();
+    }
+    CHECK(!serial_ports, "ports stayed listed %d ms after SDL_JOYSTICK_SERIAL emptied", TEST_PRESENT_MS);
+    SDL_UpdateJoysticks();
+    CHECK(SDL_fork_detect.serial_due == SDL_FORK_DETECT_NEVER, "the serial driver is due at %" SDL_PRIu64 " with no port",
+          SDL_fork_detect.serial_due);
+
+    /* At rest no update runs any of the six bodies */
+    for (d = 0; d < SDL_FORK_DETECT_DRIVER_COUNT; ++d) {
+        before[d] = SDL_fork_detect.runs[d];
+    }
+    for (i = 0; i < 500; ++i) {
+        SDL_UpdateJoysticks();
+    }
+    for (d = 0; d < SDL_FORK_DETECT_DRIVER_COUNT; ++d) {
+        CHECK(SDL_fork_detect.runs[d] == before[d], "driver %d ran its body %u times in 500 updates at rest", d,
+              (unsigned int)(SDL_fork_detect.runs[d] - before[d]));
+    }
+
+    /* Side by side: the serial body itself, on that state, changes nothing */
+    SDL_LockJoysticks();
+    SERIAL_DetectBody();
+    SDL_UnlockJoysticks();
+    CHECK(!serial_ports && !SDL_GetAtomicInt(&serial_hint_changed) && !SDL_GetAtomicInt(&serial_rescan),
+          "the serial body changed the driver's state at rest");
+
+    /* A rescan request runs the serial body once and is taken */
+    SDL_SetAtomicInt(&serial_rescan, 1);
+    runs = SDL_fork_detect.runs[SDL_FORK_DETECT_SERIAL];
+    SDL_UpdateJoysticks();
+    CHECK(SDL_fork_detect.runs[SDL_FORK_DETECT_SERIAL] == runs + 1, "a rescan request ran the serial body %u times",
+          (unsigned int)(SDL_fork_detect.runs[SDL_FORK_DETECT_SERIAL] - runs));
+    CHECK(!SDL_GetAtomicInt(&serial_rescan), "the rescan request stayed set");
+
+    /* A hint change runs the RFCOMM and DJI TCP bodies once each, and they
+       come to rest again with no device and no host */
+    before[SDL_FORK_DETECT_RFCOMM] = SDL_fork_detect.runs[SDL_FORK_DETECT_RFCOMM];
+    before[SDL_FORK_DETECT_DJITCP] = SDL_fork_detect.runs[SDL_FORK_DETECT_DJITCP];
+    SDL_SetHintWithPriority(SDL_HINT_JOYSTICK_RFCOMM, "false", SDL_HINT_OVERRIDE);
+    SDL_SetHintWithPriority(SDL_HINT_JOYSTICK_DJI_REMOTE_TCP_HOSTS, ",", SDL_HINT_OVERRIDE);
+    for (i = 0; i < 200; ++i) {
+        SDL_UpdateJoysticks();
+    }
+    CHECK(SDL_fork_detect.runs[SDL_FORK_DETECT_RFCOMM] == before[SDL_FORK_DETECT_RFCOMM] + 1,
+          "a hint change ran the RFCOMM body %u times", (unsigned int)(SDL_fork_detect.runs[SDL_FORK_DETECT_RFCOMM] - before[SDL_FORK_DETECT_RFCOMM]));
+    CHECK(SDL_fork_detect.runs[SDL_FORK_DETECT_DJITCP] == before[SDL_FORK_DETECT_DJITCP] + 1,
+          "a hint change ran the DJI TCP body %u times", (unsigned int)(SDL_fork_detect.runs[SDL_FORK_DETECT_DJITCP] - before[SDL_FORK_DETECT_DJITCP]));
+    CHECK(SDL_fork_detect.rfcomm_due == SDL_FORK_DETECT_NEVER && SDL_fork_detect.djitcp_due == SDL_FORK_DETECT_NEVER,
+          "RFCOMM is due at %" SDL_PRIu64 " and DJI TCP at %" SDL_PRIu64 " with nothing listed", SDL_fork_detect.rfcomm_due,
+          SDL_fork_detect.djitcp_due);
+}
+
 int main(int argc, char *argv[])
 {
     SDL_Joystick *wheel, *silent, *stinger, *unknown;
@@ -1354,6 +1429,7 @@ int main(int argc, char *argv[])
     if (unknown) {
         SDL_CloseJoystick(unknown);
     }
+    TestDetectGate();
     SDL_Quit();
     CheckPorts();
 

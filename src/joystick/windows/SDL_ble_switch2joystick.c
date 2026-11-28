@@ -63,6 +63,7 @@
 #include <objidlbase.h>
 
 #include "SDL_ble_gatt.h"
+#include "SDL_forkdetect.h"
 
 #include <initguid.h>
 
@@ -1707,6 +1708,9 @@ static void BLE_ConnectAndSubscribe(BLE_Run *run, Uint64 bluetooth_address, Uint
                 int c;
                 ctrl->connected_ms = SDL_GetTicks();
                 ble.controllers[ble.controller_count++] = ctrl;
+                // Detect walks the controllers on every update from now on
+                // (hifihedgehog/SDL#57). Under the joystick lock, as Detect.
+                SDL_fork_detect.switch2_due = 0;
                 if (BLE_PublishController(ctrl)) {
                     ctrl = NULL; // owned by the array now
                     // Genuine connect: clear any backoff so a later wireless reconnect
@@ -2549,10 +2553,12 @@ static bool BLE_JoystickInit(void)
     }
 
     ble.initialized = true;
+    SDL_fork_detect.switch2_due = 0;
     return true;
 }
 
-static void BLE_JoystickDetectDevices(void)
+// The body of DetectDevices as it was before hifihedgehog/SDL#57
+static void BLE_DetectBody(void)
 {
     // Drain link-loss flags set by ConnectionStatusChanged (MTA callback) and
     // the ends of the recoveries, on the joystick thread. DetectDevices runs
@@ -2640,6 +2646,28 @@ static void BLE_JoystickDetectDevices(void)
         } else {
             ++i;
         }
+    }
+}
+
+// With no controller, the body only has the watcher checked when the check
+// is due, and a controller is added only by the connect under the joystick
+// lock, which sets switch2_due to 0. So the body runs on every update while a
+// controller is listed, and otherwise when the check is due, the same
+// comparison of SDL_GetTicks with ble.watcher_checked it makes
+// (hifihedgehog/SDL#57).
+static void BLE_JoystickDetectDevices(void)
+{
+    if (!SDL_ForkDetect_Due(SDL_fork_detect.switch2_due)) {
+        return;
+    }
+    ++SDL_fork_detect.runs[SDL_FORK_DETECT_SWITCH2];
+    BLE_DetectBody();
+    if (ble.controller_count > 0) {
+        SDL_fork_detect.switch2_due = 0;
+    } else if (ble.scanning) {
+        SDL_fork_detect.switch2_due = ble.watcher_checked + BLE_WATCHER_CHECK_MS;
+    } else {
+        SDL_fork_detect.switch2_due = SDL_FORK_DETECT_NEVER;
     }
 }
 

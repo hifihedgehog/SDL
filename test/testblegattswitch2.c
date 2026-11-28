@@ -1131,6 +1131,19 @@ int SW2_References(void)
     return refs;
 }
 
+void SW2_RunDetectBody(void)
+{
+    BLE_DetectBody();
+}
+
+Uint64 SW2_WatcherChecked(void)
+{
+    return ble.watcher_checked;
+}
+
+/* testblegattdriver.c names the interval DT_SW2_WATCHER_CHECK_MS */
+SDL_COMPILE_TIME_ASSERT(sw2_watcher_check_ms, BLE_WATCHER_CHECK_MS == 2000);
+
 int SW2_Registrations(void)
 {
     int count = 0, g, i;

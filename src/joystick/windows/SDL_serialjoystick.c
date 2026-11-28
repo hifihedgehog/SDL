@@ -41,6 +41,7 @@
 #include "../usb_ids.h"
 #include "../../SDL_hints_c.h"
 #include "../../core/windows/SDL_windows.h"
+#include "SDL_forkdetect.h"
 #include "../serial/SDL_serial_engine.h"
 #include "../serial/SDL_serial_bio2_proto.h"
 #include "../serial/SDL_serial_cyberman_proto.h"
@@ -351,8 +352,8 @@ struct joystick_hwdata
 
 static SDL_Mutex *serial_lock; /* The hint string, and the port list for the notification callback */
 static char *serial_hint;
-static SDL_AtomicInt serial_hint_changed;
-static SDL_AtomicInt serial_rescan;
+#define serial_hint_changed (SDL_fork_detect.serial_hint_changed)
+#define serial_rescan (SDL_fork_detect.serial_rescan)
 static bool serial_auto;
 static bool serial_acio;                             /* SDL_HINT_JOYSTICK_KONAMI_ACIO */
 static const SDL_SerialModule *serial_bio2_module;   /* What token bio2 runs, from SDL_HINT_JOYSTICK_KONAMI_BIO2_MODE */
@@ -1588,10 +1589,12 @@ static bool SERIAL_JoystickInit(void)
     SDL_AddHintCallback(SDL_HINT_JOYSTICK_KONAMI_ACIO, SERIAL_ACIOHintChanged, NULL);
     SDL_AddHintCallback(SDL_HINT_JOYSTICK_KONAMI_BIO2_MODE, SERIAL_BIO2HintChanged, NULL);
     SDL_AddHintCallback(SDL_HINT_JOYSTICK_SERIAL, SERIAL_HintChanged, NULL);
+    SDL_fork_detect.serial_due = 0;
     return true;
 }
 
-static void SERIAL_JoystickDetectDevices(void)
+/* The body of DetectDevices as it was before hifihedgehog/SDL#57 */
+static void SERIAL_DetectBody(void)
 {
     SERIAL_Port *port;
 
@@ -1622,6 +1625,31 @@ static void SERIAL_JoystickDetectDevices(void)
         }
     }
     SERIAL_ReapPorts(false);
+}
+
+/* With no port in the list, the body acts only on its two flags and on the
+   poll, and the list grows only inside the body (SERIAL_ApplyHint and
+   SERIAL_ScanAuto). The poll runs while automatic ports are on and no COM
+   port notification is registered, both changed only inside the body or by
+   a hint callback that also sets serial_rescan. So the body runs on every
+   update while a port is listed, when a flag is set, and when the poll is
+   due, the same comparison it makes (hifihedgehog/SDL#57). */
+static void SERIAL_JoystickDetectDevices(void)
+{
+    if (!SDL_GetAtomicInt(&serial_hint_changed) && !SDL_GetAtomicInt(&serial_rescan) &&
+        !SDL_ForkDetect_Due(SDL_fork_detect.serial_due)) {
+        return;
+    }
+    ++SDL_fork_detect.runs[SDL_FORK_DETECT_SERIAL];
+    SERIAL_DetectBody();
+    if (serial_ports) {
+        SDL_fork_detect.serial_due = 0;
+    } else if (serial_auto && serial_cfgmgr32 && !serial_notification) {
+        /* serial_last_poll at 0 polls on the next update, as the body has it */
+        SDL_fork_detect.serial_due = serial_last_poll ? serial_last_poll + SERIAL_POLL_MS : 0;
+    } else {
+        SDL_fork_detect.serial_due = SDL_FORK_DETECT_NEVER;
+    }
 }
 
 static void SERIAL_SendControls(SDL_Joystick *joystick, const SDL_SerialControls *controls, Uint64 timestamp)

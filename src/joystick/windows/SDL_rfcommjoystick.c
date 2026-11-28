@@ -43,6 +43,7 @@
 
 #include "../SDL_sysjoystick.h"
 #include "../../core/windows/SDL_windows.h"
+#include "SDL_forkdetect.h"
 #include "../serial/SDL_serial_engine.h"
 #include "SDL_rfcomm_proto.h"
 #include "SDL_rfcomm_moga_proto.h"
@@ -155,7 +156,7 @@ static const char *const rfcomm_family_hints[SDL_RFCOMM_FAMILY_COUNT] = {
 };
 
 static bool rfcomm_initialized;
-static SDL_AtomicInt rfcomm_hints_changed;
+#define rfcomm_hints_changed (SDL_fork_detect.rfcomm_hints_changed)
 static RFCOMM_Device *rfcomm_devices;
 static int rfcomm_logged_known = -1;
 static int rfcomm_logged_selected = -1;
@@ -164,7 +165,7 @@ static int rfcomm_logged_selected = -1;
 static SDL_Mutex *rfcomm_paired_lock;
 static SDL_RFCOMMPaired *rfcomm_paired;
 static int rfcomm_npaired;
-static SDL_AtomicInt rfcomm_paired_changed;
+#define rfcomm_paired_changed (SDL_fork_detect.rfcomm_paired_changed)
 static SDL_Thread *rfcomm_discovery;
 static HANDLE rfcomm_discovery_stop;
 
@@ -992,10 +993,12 @@ static bool RFCOMM_JoystickInit(void)
     }
     /* The callbacks run at once, so DetectDevices applies the hints first */
     SDL_SetAtomicInt(&rfcomm_hints_changed, 1);
+    SDL_fork_detect.rfcomm_due = 0;
     return true;
 }
 
-static void RFCOMM_JoystickDetectDevices(void)
+/* The body of DetectDevices as it was before hifihedgehog/SDL#57 */
+static void RFCOMM_DetectBody(void)
 {
     RFCOMM_Device *device;
     bool apply = false;
@@ -1030,6 +1033,21 @@ static void RFCOMM_JoystickDetectDevices(void)
         RFCOMM_FlushNotes(device);
     }
     RFCOMM_ReapDevices(false);
+}
+
+/* With no device in the list, the body acts only on its two flags, and the
+   list grows only inside the body (RFCOMM_ApplyDevices). So it runs on every
+   update while a device is listed and when a flag is set
+   (hifihedgehog/SDL#57). */
+static void RFCOMM_JoystickDetectDevices(void)
+{
+    if (!SDL_GetAtomicInt(&rfcomm_hints_changed) && !SDL_GetAtomicInt(&rfcomm_paired_changed) &&
+        !SDL_ForkDetect_Due(SDL_fork_detect.rfcomm_due)) {
+        return;
+    }
+    ++SDL_fork_detect.runs[SDL_FORK_DETECT_RFCOMM];
+    RFCOMM_DetectBody();
+    SDL_fork_detect.rfcomm_due = rfcomm_devices ? 0 : SDL_FORK_DETECT_NEVER;
 }
 
 /* The MOGA lights the LED of the new id */
