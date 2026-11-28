@@ -24,6 +24,7 @@
 
 #include "SDL_sysjoystick.h"
 #include "SDL_joystick_c.h"
+#include "SDL_joystick_locked_c.h"
 #include "SDL_steam_virtual_gamepad.h"
 #include "SDL_gamepad_c.h"
 #include "SDL_gamepad_db.h"
@@ -3836,6 +3837,60 @@ bool SDL_GamepadHasAxis(SDL_Gamepad *gamepad, SDL_GamepadAxis axis)
 /*
  * Get the current state of an axis control on a gamepad
  */
+/* What one axis binding reads, and whether it gives the axis its value. An
+   axis takes its first binding that does, in SDL_GetGamepadAxis and in
+   SDL_GetGamepadSnapshot, which share this code (hifihedgehog/SDL#58). The
+   joystick lock is held and the gamepad is checked. */
+static bool SDL_GetGamepadBindingAxis_Locked(SDL_Gamepad *gamepad, const SDL_GamepadBinding *binding, Sint16 *result)
+{
+    int value = 0;
+    bool valid_input_range;
+    bool valid_output_range;
+
+    if (binding->input_type == SDL_GAMEPAD_BINDTYPE_AXIS) {
+        const int input_axis = binding->input.axis.axis;
+        /* Missing axes return zero, which would normalize to a half-pressed trigger. */
+        if (input_axis < 0 || input_axis >= gamepad->joystick->naxes) {
+            return false;
+        }
+        value = SDL_GetJoystickAxis_Locked(gamepad->joystick, input_axis);
+        if (binding->input.axis.axis_min < binding->input.axis.axis_max) {
+            valid_input_range = (value >= binding->input.axis.axis_min && value <= binding->input.axis.axis_max);
+        } else {
+            valid_input_range = (value >= binding->input.axis.axis_max && value <= binding->input.axis.axis_min);
+        }
+        if (valid_input_range) {
+            if (binding->input.axis.axis_min != binding->output.axis.axis_min || binding->input.axis.axis_max != binding->output.axis.axis_max) {
+                float normalized_value = (float)(value - binding->input.axis.axis_min) / (binding->input.axis.axis_max - binding->input.axis.axis_min);
+                value = binding->output.axis.axis_min + (int)(normalized_value * (binding->output.axis.axis_max - binding->output.axis.axis_min));
+            }
+        } else {
+            value = 0;
+        }
+    } else if (binding->input_type == SDL_GAMEPAD_BINDTYPE_BUTTON) {
+        if (SDL_GetJoystickButton_Locked(gamepad->joystick, binding->input.button)) {
+            value = binding->output.axis.axis_max;
+        }
+    } else if (binding->input_type == SDL_GAMEPAD_BINDTYPE_HAT) {
+        int hat_mask = SDL_GetJoystickHat_Locked(gamepad->joystick, binding->input.hat.hat);
+        if (hat_mask & binding->input.hat.hat_mask) {
+            value = binding->output.axis.axis_max;
+        }
+    }
+
+    if (binding->output.axis.axis_min < binding->output.axis.axis_max) {
+        valid_output_range = (value >= binding->output.axis.axis_min && value <= binding->output.axis.axis_max);
+    } else {
+        valid_output_range = (value >= binding->output.axis.axis_max && value <= binding->output.axis.axis_min);
+    }
+    // If the value is zero, there might be another binding that makes it non-zero
+    if (value != 0 && valid_output_range) {
+        *result = (Sint16)value;
+        return true;
+    }
+    return false;
+}
+
 Sint16 SDL_GetGamepadAxis(SDL_Gamepad *gamepad, SDL_GamepadAxis axis)
 {
     Sint16 result = 0;
@@ -3849,49 +3904,7 @@ Sint16 SDL_GetGamepadAxis(SDL_Gamepad *gamepad, SDL_GamepadAxis axis)
         for (i = 0; i < gamepad->num_bindings; ++i) {
             const SDL_GamepadBinding *binding = &gamepad->bindings[i];
             if (binding->output_type == SDL_GAMEPAD_BINDTYPE_AXIS && binding->output.axis.axis == axis) {
-                int value = 0;
-                bool valid_input_range;
-                bool valid_output_range;
-
-                if (binding->input_type == SDL_GAMEPAD_BINDTYPE_AXIS) {
-                    const int input_axis = binding->input.axis.axis;
-                    /* Missing axes return zero, which would normalize to a half-pressed trigger. */
-                    if (input_axis < 0 || input_axis >= gamepad->joystick->naxes) {
-                        continue;
-                    }
-                    value = SDL_GetJoystickAxis(gamepad->joystick, input_axis);
-                    if (binding->input.axis.axis_min < binding->input.axis.axis_max) {
-                        valid_input_range = (value >= binding->input.axis.axis_min && value <= binding->input.axis.axis_max);
-                    } else {
-                        valid_input_range = (value >= binding->input.axis.axis_max && value <= binding->input.axis.axis_min);
-                    }
-                    if (valid_input_range) {
-                        if (binding->input.axis.axis_min != binding->output.axis.axis_min || binding->input.axis.axis_max != binding->output.axis.axis_max) {
-                            float normalized_value = (float)(value - binding->input.axis.axis_min) / (binding->input.axis.axis_max - binding->input.axis.axis_min);
-                            value = binding->output.axis.axis_min + (int)(normalized_value * (binding->output.axis.axis_max - binding->output.axis.axis_min));
-                        }
-                    } else {
-                        value = 0;
-                    }
-                } else if (binding->input_type == SDL_GAMEPAD_BINDTYPE_BUTTON) {
-                    if (SDL_GetJoystickButton(gamepad->joystick, binding->input.button)) {
-                        value = binding->output.axis.axis_max;
-                    }
-                } else if (binding->input_type == SDL_GAMEPAD_BINDTYPE_HAT) {
-                    int hat_mask = SDL_GetJoystickHat(gamepad->joystick, binding->input.hat.hat);
-                    if (hat_mask & binding->input.hat.hat_mask) {
-                        value = binding->output.axis.axis_max;
-                    }
-                }
-
-                if (binding->output.axis.axis_min < binding->output.axis.axis_max) {
-                    valid_output_range = (value >= binding->output.axis.axis_min && value <= binding->output.axis.axis_max);
-                } else {
-                    valid_output_range = (value >= binding->output.axis.axis_max && value <= binding->output.axis.axis_min);
-                }
-                // If the value is zero, there might be another binding that makes it non-zero
-                if (value != 0 && valid_output_range) {
-                    result = (Sint16)value;
+                if (SDL_GetGamepadBindingAxis_Locked(gamepad, binding, &result)) {
                     break;
                 }
             }
@@ -3931,6 +3944,39 @@ bool SDL_GamepadHasButton(SDL_Gamepad *gamepad, SDL_GamepadButton button)
 /*
  * Get the current state of a button on a gamepad
  */
+/* Whether one button binding reads down. A button is down when any of its
+   bindings is, in SDL_GetGamepadButton and in SDL_GetGamepadSnapshot, which
+   share this code (hifihedgehog/SDL#58). The joystick lock is held and the
+   gamepad is checked. */
+static bool SDL_GetGamepadBindingButton_Locked(SDL_Gamepad *gamepad, const SDL_GamepadBinding *binding)
+{
+    bool result = false;
+
+    if (binding->input_type == SDL_GAMEPAD_BINDTYPE_AXIS) {
+        bool valid_input_range;
+
+        int value = SDL_GetJoystickAxis_Locked(gamepad->joystick, binding->input.axis.axis);
+        int threshold = binding->input.axis.axis_min + (binding->input.axis.axis_max - binding->input.axis.axis_min) / 2;
+        if (binding->input.axis.axis_min < binding->input.axis.axis_max) {
+            valid_input_range = (value >= binding->input.axis.axis_min && value <= binding->input.axis.axis_max);
+            if (valid_input_range) {
+                result |= (value >= threshold);
+            }
+        } else {
+            valid_input_range = (value >= binding->input.axis.axis_max && value <= binding->input.axis.axis_min);
+            if (valid_input_range) {
+                result |= (value <= threshold);
+            }
+        }
+    } else if (binding->input_type == SDL_GAMEPAD_BINDTYPE_BUTTON) {
+        result |= SDL_GetJoystickButton_Locked(gamepad->joystick, binding->input.button);
+    } else if (binding->input_type == SDL_GAMEPAD_BINDTYPE_HAT) {
+        int hat_mask = SDL_GetJoystickHat_Locked(gamepad->joystick, binding->input.hat.hat);
+        result |= ((hat_mask & binding->input.hat.hat_mask) != 0);
+    }
+    return result;
+}
+
 bool SDL_GetGamepadButton(SDL_Gamepad *gamepad, SDL_GamepadButton button)
 {
     bool result = false;
@@ -3944,28 +3990,7 @@ bool SDL_GetGamepadButton(SDL_Gamepad *gamepad, SDL_GamepadButton button)
         for (i = 0; i < gamepad->num_bindings; ++i) {
             const SDL_GamepadBinding *binding = &gamepad->bindings[i];
             if (binding->output_type == SDL_GAMEPAD_BINDTYPE_BUTTON && binding->output.button == button) {
-                if (binding->input_type == SDL_GAMEPAD_BINDTYPE_AXIS) {
-                    bool valid_input_range;
-
-                    int value = SDL_GetJoystickAxis(gamepad->joystick, binding->input.axis.axis);
-                    int threshold = binding->input.axis.axis_min + (binding->input.axis.axis_max - binding->input.axis.axis_min) / 2;
-                    if (binding->input.axis.axis_min < binding->input.axis.axis_max) {
-                        valid_input_range = (value >= binding->input.axis.axis_min && value <= binding->input.axis.axis_max);
-                        if (valid_input_range) {
-                            result |= (value >= threshold);
-                        }
-                    } else {
-                        valid_input_range = (value >= binding->input.axis.axis_max && value <= binding->input.axis.axis_min);
-                        if (valid_input_range) {
-                            result |= (value <= threshold);
-                        }
-                    }
-                } else if (binding->input_type == SDL_GAMEPAD_BINDTYPE_BUTTON) {
-                    result |= SDL_GetJoystickButton(gamepad->joystick, binding->input.button);
-                } else if (binding->input_type == SDL_GAMEPAD_BINDTYPE_HAT) {
-                    int hat_mask = SDL_GetJoystickHat(gamepad->joystick, binding->input.hat.hat);
-                    result |= ((hat_mask & binding->input.hat.hat_mask) != 0);
-                }
+                result |= SDL_GetGamepadBindingButton_Locked(gamepad, binding);
             }
         }
     }
@@ -4256,6 +4281,72 @@ bool SDL_GetGamepadNfcTagUid(SDL_Gamepad *gamepad, char *uid, int len)
     SDL_UnlockJoysticks();
 
     return result;
+}
+
+SDL_COMPILE_TIME_ASSERT(gamepad_snapshot_buttons, SDL_GAMEPAD_BUTTON_COUNT <= 64);
+SDL_COMPILE_TIME_ASSERT(gamepad_snapshot_joystick_buttons, SDL_GAMEPAD_SNAPSHOT_JOYSTICK_BUTTONS % 64 == 0);
+// The layout PadForge declares, the same on x64 and ARM64
+SDL_COMPILE_TIME_ASSERT(gamepad_snapshot_axes_offset, offsetof(SDL_GamepadSnapshot, axes) == 2);
+SDL_COMPILE_TIME_ASSERT(gamepad_snapshot_buttons_offset, offsetof(SDL_GamepadSnapshot, buttons) == 16);
+SDL_COMPILE_TIME_ASSERT(gamepad_snapshot_count_offset, offsetof(SDL_GamepadSnapshot, num_joystick_buttons) == 24);
+SDL_COMPILE_TIME_ASSERT(gamepad_snapshot_joystick_offset, offsetof(SDL_GamepadSnapshot, joystick_buttons) == 32);
+SDL_COMPILE_TIME_ASSERT(gamepad_snapshot_size, sizeof(SDL_GamepadSnapshot) == 64);
+
+/* A gamepad's read under one joystick lock and one object check, where the
+   single getters take both for each value (hifihedgehog/SDL#58). Each value
+   comes from the code the single getter runs. */
+bool SDL_GetGamepadSnapshot(SDL_Gamepad *gamepad, SDL_GamepadSnapshot *snapshot)
+{
+    CHECK_PARAM(!snapshot) {
+        return SDL_InvalidParamError("snapshot");
+    }
+
+    SDL_LockJoysticks();
+    {
+        SDL_Joystick *joystick;
+        bool axis_set[SDL_GAMEPAD_AXIS_COUNT];
+        int count;
+        int i;
+
+        CHECK_GAMEPAD_MAGIC(gamepad, false);
+
+        joystick = gamepad->joystick;
+        SDL_zerop(snapshot);
+        SDL_zeroa(axis_set);
+        // SDL_GamepadConnected
+        snapshot->connected = joystick->attached;
+
+        /* One walk of the bindings. An axis takes its first binding that gives
+           it a value, as SDL_GetGamepadAxis walks them, and a button is down
+           when any of its bindings is, as SDL_GetGamepadButton reads it. */
+        for (i = 0; i < gamepad->num_bindings; ++i) {
+            const SDL_GamepadBinding *binding = &gamepad->bindings[i];
+            if (binding->output_type == SDL_GAMEPAD_BINDTYPE_AXIS) {
+                const int axis = (int)binding->output.axis.axis;
+                if (axis >= 0 && axis < SDL_GAMEPAD_AXIS_COUNT && !axis_set[axis]) {
+                    axis_set[axis] = SDL_GetGamepadBindingAxis_Locked(gamepad, binding, &snapshot->axes[axis]);
+                }
+            } else if (binding->output_type == SDL_GAMEPAD_BINDTYPE_BUTTON) {
+                const int button = (int)binding->output.button;
+                if (button >= 0 && button < SDL_GAMEPAD_BUTTON_COUNT &&
+                    SDL_GetGamepadBindingButton_Locked(gamepad, binding)) {
+                    snapshot->buttons |= ((Uint64)1 << button);
+                }
+            }
+        }
+
+        // SDL_GetNumJoystickButtons and SDL_GetJoystickButton
+        snapshot->num_joystick_buttons = joystick->nbuttons;
+        count = SDL_min(joystick->nbuttons, SDL_GAMEPAD_SNAPSHOT_JOYSTICK_BUTTONS);
+        for (i = 0; i < count; ++i) {
+            if (SDL_GetJoystickButton_Locked(joystick, i)) {
+                snapshot->joystick_buttons[i / 64] |= ((Uint64)1 << (i % 64));
+            }
+        }
+    }
+    SDL_UnlockJoysticks();
+
+    return true;
 }
 
 SDL_JoystickID SDL_GetGamepadID(SDL_Gamepad *gamepad)

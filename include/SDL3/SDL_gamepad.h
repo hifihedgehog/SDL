@@ -1592,6 +1592,59 @@ extern SDL_DECLSPEC bool SDLCALL SDL_GetGamepadCapSense(SDL_Gamepad *gamepad, SD
 extern SDL_DECLSPEC bool SDLCALL SDL_GetGamepadNfcTagUid(SDL_Gamepad *gamepad, char *uid, int len);
 
 /**
+ * The number of joystick buttons an SDL_GamepadSnapshot holds.
+ *
+ * \since This macro is available since SDL 3.6.0.
+ */
+#define SDL_GAMEPAD_SNAPSHOT_JOYSTICK_BUTTONS 256
+
+/**
+ * A gamepad's state at one moment, as SDL_GetGamepadSnapshot() fills it.
+ *
+ * The layout is fixed: `connected` at byte 0, `axes` at byte 2, `buttons` at
+ * byte 16, `num_joystick_buttons` at byte 24 and `joystick_buttons` at byte
+ * 32, 64 bytes in all.
+ *
+ * \since This struct is available since SDL 3.6.0.
+ *
+ * \sa SDL_GetGamepadSnapshot
+ */
+typedef struct SDL_GamepadSnapshot
+{
+    bool connected;                     /**< What SDL_GamepadConnected() returns. */
+    Sint16 axes[SDL_GAMEPAD_AXIS_COUNT]; /**< What SDL_GetGamepadAxis() returns for each SDL_GamepadAxis. */
+    Uint64 buttons;                     /**< Bit n is set when SDL_GetGamepadButton() returns true for SDL_GamepadButton n. */
+    int num_joystick_buttons;           /**< What SDL_GetNumJoystickButtons() returns for the gamepad's joystick. */
+    Uint64 joystick_buttons[SDL_GAMEPAD_SNAPSHOT_JOYSTICK_BUTTONS / 64]; /**< Bit n % 64 of word n / 64 is set when SDL_GetJoystickButton() returns true for the joystick's button n. Buttons past the first 256 are left out. */
+} SDL_GamepadSnapshot;
+
+/**
+ * Get a gamepad's connection, axes and buttons, and its joystick's buttons,
+ * at one moment.
+ *
+ * Each value is what the single getter returns when no update runs between
+ * the calls: SDL_GamepadConnected(), SDL_GetGamepadAxis(),
+ * SDL_GetGamepadButton(), and SDL_GetNumJoystickButtons() and
+ * SDL_GetJoystickButton() on the gamepad's joystick. The snapshot holds the
+ * joystick lock once for all of them, so an update on another thread cannot
+ * fall between two of its values.
+ *
+ * \param gamepad a gamepad.
+ * \param snapshot the snapshot to fill.
+ * \returns true on success or false on failure; call SDL_GetError() for more
+ *          information.
+ *
+ * \threadsafety It is safe to call this function from any thread.
+ *
+ * \since This function is available since SDL 3.6.0.
+ *
+ * \sa SDL_GetGamepadAxis
+ * \sa SDL_GetGamepadButton
+ * \sa SDL_GetJoystickButton
+ */
+extern SDL_DECLSPEC bool SDLCALL SDL_GetGamepadSnapshot(SDL_Gamepad *gamepad, SDL_GamepadSnapshot *snapshot);
+
+/**
  * Start a rumble effect on a gamepad.
  *
  * Each call to this function cancels any previous rumble effect, and calling

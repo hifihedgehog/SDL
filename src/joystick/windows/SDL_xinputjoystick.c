@@ -231,6 +231,25 @@ static void UpdateXInputJoystickBatteryInformation(SDL_Joystick *joystick, XINPU
     SDL_SendJoystickPowerInfo(joystick, state, percent);
 }
 
+/* The battery level moves over minutes, so the update reads it at most once a
+   second, where it read it on every call (hifihedgehog/SDL#58) */
+#define XINPUT_BATTERY_INTERVAL_MS 1000
+
+/* Reads the battery into the joystick data. The reading starts zeroed, as the
+   update's did, so a failed query reads as no battery. */
+static void ReadXInputJoystickBattery(SDL_Joystick *joystick, Uint64 now)
+{
+    XINPUT_BATTERY_INFORMATION_EX battery;
+
+    SDL_zero(battery);
+    if (XINPUTGETBATTERYINFORMATION) {
+        XINPUTGETBATTERYINFORMATION(joystick->hwdata->userid, BATTERY_DEVTYPE_GAMEPAD, &battery);
+    }
+    joystick->hwdata->battery_type = battery.BatteryType;
+    joystick->hwdata->battery_level = battery.BatteryLevel;
+    joystick->hwdata->battery_due = now + XINPUT_BATTERY_INTERVAL_MS;
+}
+
 static void UpdateXInputJoystickState(SDL_Joystick *joystick, XINPUT_STATE *pXInputState, XINPUT_BATTERY_INFORMATION_EX *pBatteryInformation)
 {
     static WORD s_XInputButtons[] = {
@@ -396,6 +415,8 @@ static bool XINPUT_JoystickOpen(SDL_Joystick *joystick, SDL_JoystickDevice *devi
         return SDL_SetError("Failed to obtain XInput device capabilities. Device disconnected?");
     }
     joystick->hwdata->userid = userId;
+    // Read the battery now, so the first state the update posts carries it (hifihedgehog/SDL#58)
+    ReadXInputJoystickBattery(joystick, SDL_GetTicks());
     // The paddle reader reads the enumerated GUID here, before SDL_OpenJoystick sets joystick->guid
     joystick->hwdata->guid = device->guid;
 
@@ -410,10 +431,11 @@ static bool XINPUT_JoystickOpen(SDL_Joystick *joystick, SDL_JoystickDevice *devi
         joystick->nhats = nhats;
     } else {
         // The XInput API has a hard coded button/axis mapping, so we just match it.
-        // OpenXInput exposes Share via XInputGetSystemButtons (ordinal 109). When
-        // that pointer is non-NULL the controller's Share button lands at index 11.
+        // OpenXInput exposes Share through OpenXInputGetStateSystemV1 and
+        // XInputGetSystemButtons (ordinal 109). With either, the controller's
+        // Share button lands at index 11.
         joystick->naxes = 6;
-        joystick->nbuttons = SDL_XInputGetSystemButtons ? 12 : 11;
+        joystick->nbuttons = (SDL_XInputGetStateSystem || SDL_XInputGetSystemButtons) ? 12 : 11;
         joystick->nhats = 1;
     }
 
@@ -458,7 +480,11 @@ static void XINPUT_JoystickUpdate(SDL_Joystick *joystick)
     XINPUT_STATE XInputState;
     XINPUT_BATTERY_INFORMATION_EX XBatteryInformation;
     SDL_XINPUT_STATE_EXTENDED_V1 extended;
+    SDL_XINPUT_STATE_SYSTEM_V1 system;
     const BYTE *extra = NULL;
+    bool share_read = false;
+    bool share_down = false;
+    Uint64 now;
 
     if (!XINPUTGETSTATE) {
         return;
@@ -473,7 +499,20 @@ static void XINPUT_JoystickUpdate(SDL_Joystick *joystick)
         if (result == ERROR_SUCCESS && extended.extraByteCount == sizeof(extended.extraBytes)) {
             extra = extended.extraBytes;
         }
+    } else if (!joystick->hwdata->rb3pro_variant && SDL_XInputGetStateSystem) {
+        /* The state and the Share button from one request, where
+           XInputGetSystemButtons asks the driver again (hifihedgehog/SDL#58) */
+        SDL_zero(system);
+        system.cbSize = sizeof(system);
+        result = SDL_XInputGetStateSystem(joystick->hwdata->userid, &system);
+        XInputState = system.state;
+        if (result == ERROR_SUCCESS && system.systemButtonsValid) {
+            share_read = true;
+            share_down = (system.systemButtons.ExtraSystemButtons & XINPUT_GAMEPAD_EXTRAS_SHARE) != 0;
+        }
     } else {
+        // Zeroed, so a read that fails leaves packet number 0, which posts nothing
+        SDL_zero(XInputState);
         result = XINPUTGETSTATE(joystick->hwdata->userid, &XInputState);
     }
     if (result == ERROR_DEVICE_NOT_CONNECTED) {
@@ -485,11 +524,15 @@ static void XINPUT_JoystickUpdate(SDL_Joystick *joystick)
         return;
     }
 
-    // FIXME: This does end up making a device ioctl() to query data, we shouldn't do this every update.
-    SDL_zero(XBatteryInformation);
-    if (XINPUTGETBATTERYINFORMATION) {
-        result = XINPUTGETBATTERYINFORMATION(joystick->hwdata->userid, BATTERY_DEVTYPE_GAMEPAD, &XBatteryInformation);
+    /* The battery query is a device ioctl, so the update takes a new reading at
+       most once a second and posts the last one where it posted each
+       (hifihedgehog/SDL#58) */
+    now = SDL_GetTicks();
+    if (now >= joystick->hwdata->battery_due) {
+        ReadXInputJoystickBattery(joystick, now);
     }
+    XBatteryInformation.BatteryType = joystick->hwdata->battery_type;
+    XBatteryInformation.BatteryLevel = joystick->hwdata->battery_level;
 
 #if defined(SDL_PLATFORM_XBOXONE) || defined(SDL_PLATFORM_XBOXSERIES)
     // XInputOnGameInput doesn't ever change dwPacketNumber, so have to just update every frame
@@ -517,16 +560,20 @@ static void XINPUT_JoystickUpdate(SDL_Joystick *joystick)
     }
 #endif
 
-    // Poll the OpenXInput Share button channel (ordinal 109) every frame.
-    // The API has no packet number, so we read each tick and rely on
-    // SDL_SendJoystickButton to deduplicate unchanged state. The Rock Band 3
-    // Pro instruments have no Share button: the byte OpenXInput reads for it
-    // carries their pedal connection, and button 11 is overdrive or solo.
-    if (SDL_XInputGetSystemButtons && !joystick->hwdata->rb3pro_variant) {
+    // Post the OpenXInput Share button every frame. The API has no packet
+    // number, so we read each tick and rely on SDL_SendJoystickButton to
+    // deduplicate unchanged state. It came with the state above from
+    // OpenXInputGetStateSystemV1, or else comes from XInputGetSystemButtons
+    // (ordinal 109). The Rock Band 3 Pro instruments have no Share button: the
+    // byte OpenXInput reads for it carries their pedal connection, and button
+    // 11 is overdrive or solo.
+    if (share_read) {
+        SDL_SendJoystickButton(SDL_GetTicksNS(), joystick, 11, share_down);
+    } else if (SDL_XInputGetSystemButtons && !SDL_XInputGetStateSystem && !joystick->hwdata->rb3pro_variant) {
         XINPUT_SYSTEM_BUTTONS sys;
         SDL_zero(sys);
         if (SDL_XInputGetSystemButtons(joystick->hwdata->userid, &sys, NULL) == ERROR_SUCCESS) {
-            bool share_down = (sys.ExtraSystemButtons & XINPUT_GAMEPAD_EXTRAS_SHARE) != 0;
+            share_down = (sys.ExtraSystemButtons & XINPUT_GAMEPAD_EXTRAS_SHARE) != 0;
             SDL_SendJoystickButton(SDL_GetTicksNS(), joystick, 11, share_down);
         }
     }
