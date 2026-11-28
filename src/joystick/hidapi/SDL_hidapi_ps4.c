@@ -29,6 +29,7 @@
 #include "../SDL_sysjoystick.h"
 #include "SDL_hidapijoystick_c.h"
 #include "SDL_hidapi_rumble.h"
+#include "SDL_hidapi_ps_trigger.h"
 
 #ifdef SDL_JOYSTICK_HIDAPI_PS4
 
@@ -186,6 +187,7 @@ typedef struct
     Uint64 sensor_ticks;
     Uint16 last_tick;
     Uint16 valid_crc_packets; // wrapping counter
+    SDL_PSTrigger triggers[2]; // L2 and R2, each analog or digital (hifihedgehog/SDL#62)
     PS4StatePacket_t last_state;
 } SDL_DriverPS4_Context;
 
@@ -876,6 +878,7 @@ static bool HIDAPI_DriverPS4_OpenJoystick(SDL_HIDAPI_Device *device, SDL_Joystic
     ctx->rumble_right = 0;
     ctx->color_set = false;
     SDL_zero(ctx->last_state);
+    SDL_zeroa(ctx->triggers);
 
     // Initialize player index (needed for setting LEDs)
     ctx->player_index = SDL_GetJoystickPlayerIndex(joystick);
@@ -1118,15 +1121,6 @@ static void HIDAPI_DriverPS4_HandleStatePacket(SDL_Joystick *joystick, SDL_hid_d
         SDL_SendJoystickButton(timestamp, joystick, SDL_GAMEPAD_BUTTON_RIGHT_STICK, ((data & 0x80) != 0));
     }
 
-    /* Some fightsticks, ex: Victrix FS Pro will only this these digital trigger bits and not the analog values so this needs to run whenever the
-       trigger is evaluated
-    */
-    if (packet->rgucButtonsHatAndCounter[1] & 0x0C) {
-        Uint8 data = packet->rgucButtonsHatAndCounter[1];
-        packet->ucTriggerLeft = (data & 0x04) && packet->ucTriggerLeft == 0 ? 255 : packet->ucTriggerLeft;
-        packet->ucTriggerRight = (data & 0x08) && packet->ucTriggerRight == 0 ? 255 : packet->ucTriggerRight;
-    }
-
     if (ctx->last_state.rgucButtonsHatAndCounter[2] != packet->rgucButtonsHatAndCounter[2]) {
         Uint8 data = (packet->rgucButtonsHatAndCounter[2] & 0x03);
 
@@ -1134,10 +1128,13 @@ static void HIDAPI_DriverPS4_HandleStatePacket(SDL_Joystick *joystick, SDL_hid_d
         SDL_SendJoystickButton(timestamp, joystick, SDL_GAMEPAD_BUTTON_PS4_TOUCHPAD, ((data & 0x02) != 0));
     }
 
-    axis = ((int)packet->ucTriggerLeft * 257) - 32768;
-    SDL_SendJoystickAxis(timestamp, joystick, SDL_GAMEPAD_AXIS_LEFT_TRIGGER, axis);
-    axis = ((int)packet->ucTriggerRight * 257) - 32768;
-    SDL_SendJoystickAxis(timestamp, joystick, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, axis);
+    /* Some fightsticks, such as the Victrix Pro FS, set only the digital
+       trigger bits and leave the analog values at 0. Each trigger's kind
+       decides what a set bit means (hifihedgehog/SDL#62). */
+    SDL_PS_SendTrigger(timestamp, joystick, SDL_GAMEPAD_AXIS_LEFT_TRIGGER, &ctx->triggers[0],
+                       (packet->rgucButtonsHatAndCounter[1] & 0x04) != 0, packet->ucTriggerLeft);
+    SDL_PS_SendTrigger(timestamp, joystick, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, &ctx->triggers[1],
+                       (packet->rgucButtonsHatAndCounter[1] & 0x08) != 0, packet->ucTriggerRight);
     axis = ((int)packet->ucLeftJoystickX * 257) - 32768;
     SDL_SendJoystickAxis(timestamp, joystick, SDL_GAMEPAD_AXIS_LEFTX, axis);
     axis = ((int)packet->ucLeftJoystickY * 257) - 32768;
@@ -1375,6 +1372,11 @@ static bool HIDAPI_DriverPS4_UpdateDevice(SDL_HIDAPI_Device *device)
 #endif
             break;
         }
+    }
+
+    if (joystick) {
+        // After every report, so a queued report decides a hold first (hifihedgehog/SDL#62)
+        SDL_PS_ExpireTriggerHolds(joystick, ctx->triggers, now);
     }
 
     if (device->is_bluetooth) {

@@ -26,6 +26,7 @@
 #include "../SDL_sysjoystick.h"
 #include "SDL_hidapijoystick_c.h"
 #include "SDL_hidapi_rumble.h"
+#include "SDL_hidapi_ps_trigger.h"
 
 #ifdef SDL_JOYSTICK_HIDAPI_PS5
 
@@ -265,6 +266,8 @@ typedef struct
     // Last published value of the eight status bytes at payload offset 40
     // (hifihedgehog/SDL#28 follow-up, PadForge#433).
     Uint64 status_bytes;
+    // L2 and R2, each analog or digital, for both report forms (hifihedgehog/SDL#62)
+    SDL_PSTrigger triggers[2];
     union
     {
         PS5SimpleStatePacket_t simple;
@@ -1000,6 +1003,7 @@ static bool HIDAPI_DriverPS5_OpenJoystick(SDL_HIDAPI_Device *device, SDL_Joystic
     ctx->color_set = false;
     ctx->led_reset_state = k_EDS5LEDResetStateNone;
     SDL_zero(ctx->last_state);
+    SDL_zeroa(ctx->triggers);
 
     // Initialize player index (needed for setting LEDs)
     ctx->player_index = SDL_GetJoystickPlayerIndex(joystick);
@@ -1255,18 +1259,11 @@ static void HIDAPI_DriverPS5_HandleSimpleStatePacket(SDL_Joystick *joystick, SDL
         SDL_SendJoystickButton(timestamp, joystick, SDL_GAMEPAD_BUTTON_PS5_TOUCHPAD, ((data & 0x02) != 0));
     }
 
-    if (packet->ucTriggerLeft == 0 && (packet->rgucButtonsHatAndCounter[1] & 0x04)) {
-        axis = SDL_JOYSTICK_AXIS_MAX;
-    } else {
-        axis = ((int)packet->ucTriggerLeft * 257) - 32768;
-    }
-    SDL_SendJoystickAxis(timestamp, joystick, SDL_GAMEPAD_AXIS_LEFT_TRIGGER, axis);
-    if (packet->ucTriggerRight == 0 && (packet->rgucButtonsHatAndCounter[1] & 0x08)) {
-        axis = SDL_JOYSTICK_AXIS_MAX;
-    } else {
-        axis = ((int)packet->ucTriggerRight * 257) - 32768;
-    }
-    SDL_SendJoystickAxis(timestamp, joystick, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, axis);
+    // A set trigger bit means what the trigger's kind says (hifihedgehog/SDL#62)
+    SDL_PS_SendTrigger(timestamp, joystick, SDL_GAMEPAD_AXIS_LEFT_TRIGGER, &ctx->triggers[0],
+                       (packet->rgucButtonsHatAndCounter[1] & 0x04) != 0, packet->ucTriggerLeft);
+    SDL_PS_SendTrigger(timestamp, joystick, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, &ctx->triggers[1],
+                       (packet->rgucButtonsHatAndCounter[1] & 0x08) != 0, packet->ucTriggerRight);
     axis = ((int)packet->ucLeftJoystickX * 257) - 32768;
     SDL_SendJoystickAxis(timestamp, joystick, SDL_GAMEPAD_AXIS_LEFTX, axis);
     axis = ((int)packet->ucLeftJoystickY * 257) - 32768;
@@ -1352,18 +1349,11 @@ static void HIDAPI_DriverPS5_HandleStatePacketCommon(SDL_Joystick *joystick, SDL
         SDL_SendJoystickButton(timestamp, joystick, SDL_GAMEPAD_BUTTON_PS5_RIGHT_PADDLE, ((data & 0x80) != 0));
     }
 
-    if (packet->ucTriggerLeft == 0 && (packet->rgucButtonsAndHat[1] & 0x04)) {
-        axis = SDL_JOYSTICK_AXIS_MAX;
-    } else {
-        axis = ((int)packet->ucTriggerLeft * 257) - 32768;
-    }
-    SDL_SendJoystickAxis(timestamp, joystick, SDL_GAMEPAD_AXIS_LEFT_TRIGGER, axis);
-    if (packet->ucTriggerRight == 0 && (packet->rgucButtonsAndHat[1] & 0x08)) {
-        axis = SDL_JOYSTICK_AXIS_MAX;
-    } else {
-        axis = ((int)packet->ucTriggerRight * 257) - 32768;
-    }
-    SDL_SendJoystickAxis(timestamp, joystick, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, axis);
+    // A set trigger bit means what the trigger's kind says (hifihedgehog/SDL#62)
+    SDL_PS_SendTrigger(timestamp, joystick, SDL_GAMEPAD_AXIS_LEFT_TRIGGER, &ctx->triggers[0],
+                       (packet->rgucButtonsAndHat[1] & 0x04) != 0, packet->ucTriggerLeft);
+    SDL_PS_SendTrigger(timestamp, joystick, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, &ctx->triggers[1],
+                       (packet->rgucButtonsAndHat[1] & 0x08) != 0, packet->ucTriggerRight);
     axis = ((int)packet->ucLeftJoystickX * 257) - 32768;
     SDL_SendJoystickAxis(timestamp, joystick, SDL_GAMEPAD_AXIS_LEFTX, axis);
     axis = ((int)packet->ucLeftJoystickY * 257) - 32768;
@@ -1735,6 +1725,11 @@ static bool HIDAPI_DriverPS5_UpdateDevice(SDL_HIDAPI_Device *device)
 #endif
             break;
         }
+    }
+
+    if (joystick) {
+        // After every report, so a queued report decides a hold first (hifihedgehog/SDL#62)
+        SDL_PS_ExpireTriggerHolds(joystick, ctx->triggers, now);
     }
 
     if (ctx->firmware_read_pending) {

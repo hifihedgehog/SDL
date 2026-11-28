@@ -40,10 +40,21 @@
    4. Every report 0x11 to 0x19 arrives whole through UpdateDevice, at its
       own length and padded to 547 bytes, and a headset microphone stream of
       state and audio reports keeps the state posting.
+   5. L2 and R2, hifihedgehog/SDL#62. A trigger whose bit comes one report
+      before its byte leaves 0 posts no full press, and a trigger that sends
+      only its bit is a full press from its second report, on L2 and R2 in
+      both roles at once. A new open starts each trigger unknown again. A
+      hold no report decides turns digital after 50 ms of the scripted
+      clock, after the update has read every queued report. The bit cleared
+      during a hold, two reports in one update, a bit two reports before the
+      byte, and an analog trigger that later sends only its bit. Every report
+      checks what the driver posted on each trigger. These reports are
+      Bluetooth 0x11, and USB state reports reach the same HandleStatePacket.
 
    The driver in this file calls the fake, not SDL's HID backends. Each name
-   through which it reads, queues a write or adds a joystick is defined below
-   before the driver source is included. This object defines
+   through which it reads, queues a write, adds a joystick, reads the clock
+   or posts a trigger is defined below before the driver source is
+   included. This object defines
    SDL_HIDAPI_DriverPS4, so SDL's own copy of the driver is never linked, as
    in the Wii driver's test. Before the link, test/ps4-driver/CheckSystem.cmake
    reads this object's symbols and fails the build when it still imports a
@@ -65,6 +76,8 @@ static int Fake_SendRumble(SDL_HIDAPI_Device *device, const Uint8 *data, int siz
 static bool Fake_JoystickConnected(SDL_HIDAPI_Device *device, SDL_JoystickID *pJoystickID);
 static void Fake_JoystickDisconnected(SDL_HIDAPI_Device *device, SDL_JoystickID joystickID);
 static SDL_Joystick *Fake_GetJoystickFromID(SDL_JoystickID instance_id);
+static Uint64 Fake_GetTicks(void);
+static void Fake_SendJoystickAxis(Uint64 timestamp, SDL_Joystick *stick, Uint8 axis, Sint16 value);
 
 #undef SDL_hid_read_timeout
 #define SDL_hid_read_timeout Fake_hid_read_timeout
@@ -77,6 +90,10 @@ static SDL_Joystick *Fake_GetJoystickFromID(SDL_JoystickID instance_id);
 #define HIDAPI_JoystickDisconnected Fake_JoystickDisconnected
 #undef SDL_GetJoystickFromID
 #define SDL_GetJoystickFromID Fake_GetJoystickFromID
+#undef SDL_GetTicks
+#define SDL_GetTicks Fake_GetTicks
+#undef SDL_SendJoystickAxis
+#define SDL_SendJoystickAxis Fake_SendJoystickAxis
 
 #include "../src/joystick/hidapi/SDL_hidapi_ps4.c"
 
@@ -88,6 +105,8 @@ static SDL_Joystick *Fake_GetJoystickFromID(SDL_JoystickID instance_id);
 #undef HIDAPI_JoystickConnected
 #undef HIDAPI_JoystickDisconnected
 #undef SDL_GetJoystickFromID
+#undef SDL_GetTicks
+#undef SDL_SendJoystickAxis
 
 #include <stdio.h>
 
@@ -274,9 +293,42 @@ static SDL_Joystick *Fake_GetJoystickFromID(SDL_JoystickID instance_id)
     return (joystick && joystick->instance_id == instance_id) ? joystick : NULL;
 }
 
+/* The clock the driver reads, in ms. It moves only when a scenario moves it. */
+static Uint64 fake_ticks;
+
+static Uint64 Fake_GetTicks(void)
+{
+    return fake_ticks;
+}
+
+/* What the driver posts on L2 and R2, before SDL's own checks: every post,
+   the last value, and the posts of a full press */
+static struct
+{
+    int posts;
+    int full;
+    Sint16 last;
+} trigger_posts[2];
+
+static void Fake_SendJoystickAxis(Uint64 timestamp, SDL_Joystick *stick, Uint8 axis, Sint16 value)
+{
+    if (axis == SDL_GAMEPAD_AXIS_LEFT_TRIGGER || axis == SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) {
+        const int t = (axis == SDL_GAMEPAD_AXIS_LEFT_TRIGGER) ? 0 : 1;
+
+        ++trigger_posts[t].posts;
+        trigger_posts[t].last = value;
+        if (value == SDL_JOYSTICK_AXIS_MAX) {
+            ++trigger_posts[t].full;
+        }
+    }
+    SDL_SendJoystickAxis(timestamp, stick, axis, value);
+}
+
 static void ResetFake(void)
 {
     SDL_zero(fake);
+    SDL_zeroa(trigger_posts);
+    fake_ticks = 1000;
 }
 
 /* As the HIDAPI layer sets a device up: InitDevice under the joystick lock.
@@ -761,6 +813,256 @@ static void TestMicrophoneStream(void)
     }
 }
 
+/* 5: L2 and R2 (hifihedgehog/SDL#62) */
+#define L2_BIT 0x04
+#define R2_BIT 0x08
+#define TRIGGER_HELD   100000 /* What a trigger posts in a report that holds it: nothing */
+#define TRIGGER_REST   SDL_JOYSTICK_AXIS_MIN
+#define TRIGGER_FULL   SDL_JOYSTICK_AXIS_MAX
+
+/* A good report 0x11 with the trigger bits in the second button byte and the
+   trigger bytes after the third (SDL_hidapi_ps4.c, PS4StatePacket_t) */
+static void QueueTriggers(Uint8 bits, Uint8 left, Uint8 right)
+{
+    Uint8 report[FAKE_REPORT_SIZE];
+    const int length = BuildReport(report, 0x11, true, false, 0x00, 0, true);
+    Uint32 crc;
+
+    report[8] = bits;
+    report[10] = left;
+    report[11] = right;
+    crc = ReportCrc(0xA1, report, length);
+    report[length - 4] = (Uint8)crc;
+    report[length - 3] = (Uint8)(crc >> 8);
+    report[length - 2] = (Uint8)(crc >> 16);
+    report[length - 1] = (Uint8)(crc >> 24);
+    Fake_Queue(report, length);
+}
+
+/* After one update, what trigger t posted since its count stood at before:
+   one post of expected, or nothing for TRIGGER_HELD. The joystick holds what SDL
+   took. */
+static void ExpectTrigger(const char *what, int t, int expected, int before)
+{
+    static const Uint8 axes[2] = { SDL_GAMEPAD_AXIS_LEFT_TRIGGER, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER };
+    const char *name = t ? "R2" : "L2";
+
+    if (expected == TRIGGER_HELD) {
+        CHECK(trigger_posts[t].posts == before, "%s: %s posted %d where it holds", what, name, trigger_posts[t].last);
+        return;
+    }
+    CHECK(trigger_posts[t].posts == before + 1 && trigger_posts[t].last == expected, "%s: %s posted %d times, the last %d, not %d once", what, name,
+          trigger_posts[t].posts - before, trigger_posts[t].last, expected);
+    CHECK(joystick->axes[axes[t]].value == expected, "%s: the joystick's %s is %d, not %d", what, name, joystick->axes[axes[t]].value,
+          expected);
+}
+
+/* One report in one update, and what each trigger posted for it */
+static void Step(const char *what, Uint8 bits, Uint8 left, Uint8 right, int expect_left, int expect_right)
+{
+    const int before_left = trigger_posts[0].posts;
+    const int before_right = trigger_posts[1].posts;
+
+    QueueTriggers(bits, left, right);
+    Update();
+    ExpectTrigger(what, 0, expect_left, before_left);
+    ExpectTrigger(what, 1, expect_right, before_right);
+}
+
+/* Which trigger plays the analog one in RunKinds, and which the digital */
+static bool analog_left;
+
+static void StepKinds(const char *what, bool a_bit, Uint8 a_byte, bool d_bit, Uint8 d_byte, int expect_a, int expect_d)
+{
+    const Uint8 a_mask = analog_left ? L2_BIT : R2_BIT;
+    const Uint8 d_mask = analog_left ? R2_BIT : L2_BIT;
+    const Uint8 bits = (Uint8)((a_bit ? a_mask : 0) | (d_bit ? d_mask : 0));
+
+    if (analog_left) {
+        Step(what, bits, a_byte, d_byte, expect_a, expect_d);
+    } else {
+        Step(what, bits, d_byte, a_byte, expect_d, expect_a);
+    }
+}
+
+/* Both roles at once. The analog trigger sets its bit a report before its
+   byte leaves 0, as PadForge#618 reads the PowerA FUSION Pro PS4 V2. The
+   digital trigger sends only its bit, as the Victrix Pro FS does (upstream
+   3154d92473). */
+static void RunKinds(void)
+{
+    const int a = analog_left ? 0 : 1;
+    const int d = 1 - a;
+    const int full_a = trigger_posts[a].full;
+    const int full_d = trigger_posts[d].full;
+
+    StepKinds("the analog trigger's bit before its byte", true, 0, false, 0, TRIGGER_HELD, TRIGGER_REST);
+    StepKinds("its byte leaves 0, the other's bit alone", true, 40, true, 0, AxisFor(40), TRIGGER_HELD);
+    StepKinds("the other's bit alone again", true, 90, true, 0, AxisFor(90), TRIGGER_FULL);
+    StepKinds("both released", false, 0, false, 0, TRIGGER_REST, TRIGGER_REST);
+    StepKinds("both bits with both bytes at 0", true, 0, true, 0, TRIGGER_REST, TRIGGER_FULL);
+    StepKinds("the analog trigger's byte, the other released", true, 60, false, 0, AxisFor(60), TRIGGER_REST);
+    StepKinds("the digital trigger sends a byte", false, 0, true, 70, TRIGGER_REST, AxisFor(70));
+    StepKinds("then its bit with its byte at 0", false, 0, true, 0, TRIGGER_REST, TRIGGER_REST);
+    CHECK(trigger_posts[a].full == full_a, "the analog trigger posted %d full presses", trigger_posts[a].full - full_a);
+    CHECK(trigger_posts[d].full == full_d + 2, "the digital trigger posted %d full presses, not 2", trigger_posts[d].full - full_d);
+    CHECK(Ctx()->triggers[a].kind == SDL_PS_TRIGGER_ANALOG && Ctx()->triggers[d].kind == SDL_PS_TRIGGER_ANALOG,
+          "the triggers are kinds %d and %d, not both analog", Ctx()->triggers[a].kind, Ctx()->triggers[d].kind);
+}
+
+static void TestTriggerKinds(void)
+{
+    scenario = "L2 analog, R2 digital";
+    if (!StartAndOpen(false)) {
+        return;
+    }
+    analog_left = true;
+    RunKinds();
+
+    /* The roles swap after a new open, which starts both triggers unknown */
+    scenario = "L2 digital, R2 analog, after a new open";
+    CloseRecord();
+    if (!OpenRecord()) {
+        CHECK(false, "the second open failed");
+        CloseRecord();
+        StopDevice();
+        return;
+    }
+    analog_left = false;
+    RunKinds();
+    Finish();
+}
+
+static void TestTriggerHolds(void)
+{
+    int before, full;
+
+    scenario = "a stick that reports only on a change";
+    if (!StartAndOpen(false)) {
+        return;
+    }
+    Step("L2's bit, then no report", L2_BIT, 0, 0, TRIGGER_HELD, TRIGGER_REST);
+    before = trigger_posts[0].posts;
+    /* The bound is 50 ms, written out so a change to it shows here */
+    fake_ticks += 49;
+    Update();
+    CHECK(trigger_posts[0].posts == before, "49 ms into the hold L2 posted %d", trigger_posts[0].last);
+    fake_ticks += 1;
+    Update();
+    ExpectTrigger("50 ms into the hold", 0, TRIGGER_FULL, before);
+    CHECK(Ctx()->triggers[0].kind == SDL_PS_TRIGGER_DIGITAL, "the hold left L2 kind %d", Ctx()->triggers[0].kind);
+    Step("L2 released", 0, 0, 0, TRIGGER_REST, TRIGGER_REST);
+    Step("L2 pressed again", L2_BIT, 0, 0, TRIGGER_FULL, TRIGGER_REST);
+    Step("L2 released again", 0, 0, 0, TRIGGER_REST, TRIGGER_REST);
+
+    /* A first press shorter than the bound, with no report between its press
+       and its release, posts nothing, and the next press holds again */
+    scenario = "a first tap shorter than the bound";
+    full = trigger_posts[1].full;
+    Step("R2's bit", R2_BIT, 0, 0, TRIGGER_REST, TRIGGER_HELD);
+    fake_ticks += 30;
+    Step("R2 released 30 ms later", 0, 0, 0, TRIGGER_REST, TRIGGER_REST);
+    before = trigger_posts[1].posts;
+    fake_ticks += 100;
+    Update();
+    CHECK(trigger_posts[1].posts == before && trigger_posts[1].full == full, "a released hold posted %d", trigger_posts[1].last);
+    Step("R2's bit again", R2_BIT, 0, 0, TRIGGER_REST, TRIGGER_HELD);
+    Step("R2's bit in the next report", R2_BIT, 0, 0, TRIGGER_REST, TRIGGER_FULL);
+
+    /* The bit cleared during a hold leaves the trigger unknown */
+    scenario = "the bit cleared during a hold";
+    CloseRecord();
+    if (!OpenRecord()) {
+        CHECK(false, "the second open failed");
+        CloseRecord();
+        StopDevice();
+        return;
+    }
+    Step("L2's bit", L2_BIT, 0, 0, TRIGGER_HELD, TRIGGER_REST);
+    Step("L2's bit cleared", 0, 0, 0, TRIGGER_REST, TRIGGER_REST);
+    CHECK(Ctx()->triggers[0].kind == SDL_PS_TRIGGER_UNKNOWN, "a cleared hold left L2 kind %d", Ctx()->triggers[0].kind);
+    Step("L2's bit again", L2_BIT, 0, 0, TRIGGER_HELD, TRIGGER_REST);
+    Step("L2's bit in the next report", L2_BIT, 0, 0, TRIGGER_FULL, TRIGGER_REST);
+    Finish();
+}
+
+static void TestTriggerQueue(void)
+{
+    int before, full;
+
+    /* An update reads every queued report before it ends a hold */
+    scenario = "a queued report read after the bound";
+    if (!StartAndOpen(false)) {
+        return;
+    }
+    Step("L2's bit", L2_BIT, 0, 0, TRIGGER_HELD, TRIGGER_REST);
+    fake_ticks += 60;
+    before = trigger_posts[0].posts;
+    full = trigger_posts[0].full;
+    QueueTriggers(L2_BIT, 40, 0);
+    Update();
+    ExpectTrigger("its byte, read 60 ms later", 0, AxisFor(40), before);
+    CHECK(trigger_posts[0].full == full, "the hold posted a full press before the queued report");
+
+    /* The old rule posted a full press and then the byte in such an update,
+       which ends at the same value */
+    scenario = "two reports in one update";
+    CloseRecord();
+    if (!OpenRecord()) {
+        CHECK(false, "the second open failed");
+        CloseRecord();
+        StopDevice();
+        return;
+    }
+    before = trigger_posts[0].posts;
+    full = trigger_posts[0].full;
+    QueueTriggers(L2_BIT, 0, 0);
+    QueueTriggers(L2_BIT, 50, 0);
+    Update();
+    CHECK(trigger_posts[0].posts == before + 1 && trigger_posts[0].last == AxisFor(50) && trigger_posts[0].full == full,
+          "L2 posted %d times, the last %d, with %d full presses, for its bit and then its byte", trigger_posts[0].posts - before,
+          trigger_posts[0].last, trigger_posts[0].full - full);
+    before = trigger_posts[1].posts;
+    full = trigger_posts[1].full;
+    QueueTriggers(R2_BIT, 0, 0);
+    QueueTriggers(R2_BIT, 0, 0);
+    Update();
+    CHECK(trigger_posts[1].posts == before + 1 && trigger_posts[1].last == TRIGGER_FULL && trigger_posts[1].full == full + 1,
+          "R2 posted %d times, the last %d, for two reports of its bit alone", trigger_posts[1].posts - before, trigger_posts[1].last);
+    Finish();
+}
+
+/* What the rule leaves, named in the ticket's close: a bit two reports
+   before the byte posts full presses on the first press after an open, and
+   an analog trigger stays analog until the next open */
+static void TestTriggerLimits(void)
+{
+    int before;
+
+    scenario = "a bit two reports before the byte";
+    if (!StartAndOpen(false)) {
+        return;
+    }
+    Step("L2's bit", L2_BIT, 0, 0, TRIGGER_HELD, TRIGGER_REST);
+    Step("L2's bit again", L2_BIT, 0, 0, TRIGGER_FULL, TRIGGER_REST);
+    Step("its byte leaves 0", L2_BIT, 30, 0, AxisFor(30), TRIGGER_REST);
+    Step("L2 released", 0, 0, 0, TRIGGER_REST, TRIGGER_REST);
+    Step("the next press, bit first", L2_BIT, 0, 0, TRIGGER_REST, TRIGGER_REST);
+    Step("bit again", L2_BIT, 0, 0, TRIGGER_REST, TRIGGER_REST);
+    CHECK(trigger_posts[0].full == 1, "L2 posted %d full presses, not the first press's one", trigger_posts[0].full);
+
+    scenario = "an analog trigger that later sends only its bit";
+    Step("R2's byte", R2_BIT, 0, 50, TRIGGER_REST, AxisFor(50));
+    Step("R2 released", 0, 0, 0, TRIGGER_REST, TRIGGER_REST);
+    Step("R2's bit alone", R2_BIT, 0, 0, TRIGGER_REST, TRIGGER_REST);
+    Step("R2's bit alone again", R2_BIT, 0, 0, TRIGGER_REST, TRIGGER_REST);
+    before = trigger_posts[1].posts;
+    fake_ticks += 100;
+    Update();
+    CHECK(trigger_posts[1].posts == before && trigger_posts[1].full == 0, "an analog R2 posted %d full presses", trigger_posts[1].full);
+    Finish();
+}
+
 int main(int argc, char *argv[])
 {
     (void)argc;
@@ -780,6 +1082,10 @@ int main(int argc, char *argv[])
     TestSkipped();
     TestWholeReads();
     TestMicrophoneStream();
+    TestTriggerKinds();
+    TestTriggerHolds();
+    TestTriggerQueue();
+    TestTriggerLimits();
 
     SDL_Quit();
 
