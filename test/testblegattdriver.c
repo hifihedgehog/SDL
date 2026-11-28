@@ -5044,6 +5044,9 @@ done:
    that answers 649d4ac9 the wait for the unified input, and the console
    session */
 #define DT_SW2_WAIT_MS 10000
+/* BLE_WATCHER_CHECK_MS of the Switch 2 driver, which the scripted Switch 2's
+   own file compiles */
+#define DT_SW2_WATCHER_CHECK_MS 2000
 
 /* BLE_CONSOLE_FALLBACK_MS of SDL_ble_switch2joystick.c */
 #define DT_SW2_FALLBACK_MS 1500
@@ -8050,6 +8053,155 @@ static const Uint8 dt_sw2_shutdown[] = { 0x06, 0x02, 0x00, 0x00, 0x00, 0x00, 0x0
    controller that ignored it */
 #define DT_SW2_SHUTDOWN_GRACE_MS 2000
 
+/* Holds blegatt_lock until told to let it go */
+static int SDLCALL DT_HoldGattLock(void *data)
+{
+    SDL_Semaphore **semaphores = (SDL_Semaphore **)data;
+
+    SDL_LockMutex(blegatt_lock);
+    SDL_SignalSemaphore(semaphores[0]);
+    SDL_WaitSemaphore(semaphores[1]);
+    SDL_UnlockMutex(blegatt_lock);
+    return 0;
+}
+
+/* Over ms of updates: how many times a driver's DetectDevices body ran, and
+   how many watcher checks the transport got (hifihedgehog/SDL#57) */
+static void DT_GateWindow(int driver, int ms, Uint32 *runs, int *checks)
+{
+    const Uint32 runs_before = SDL_fork_detect.runs[driver];
+    const int checks_before = DT_Count(FAKE_CHECK_WATCHER, -1);
+
+    DT_PumpFor(ms);
+    *runs = SDL_fork_detect.runs[driver] - runs_before;
+    *checks = DT_Count(FAKE_CHECK_WATCHER, -1) - checks_before;
+}
+
+/* Scenario (4): the BLE GATT driver's DetectDevices runs its body only when
+   a flag is set, a connection is listed or the watcher check is due
+   (hifihedgehog/SDL#57) */
+static void ScenarioDetectGateGatt(void)
+{
+    SDL_Semaphore *semaphores[2] = { NULL, NULL };
+    SDL_Thread *holder;
+    Uint32 runs;
+    int checks, listeners, i;
+
+    DT_Begin("4", "the BLE GATT driver runs its body only when it has work");
+    if (!DT_Start(NULL, NULL)) {
+        goto done;
+    }
+    DT_PumpFor(DT_QUIET_MS);
+
+    /* No family on: no listener, and no update runs the body */
+    runs = SDL_fork_detect.runs[SDL_FORK_DETECT_BLEGATT];
+    for (i = 0; i < 500; ++i) {
+        SDL_UpdateJoysticks();
+    }
+    DT_CHECK(SDL_fork_detect.runs[SDL_FORK_DETECT_BLEGATT] == runs, "the body ran %u times in 500 updates with no family on",
+             (unsigned int)(SDL_fork_detect.runs[SDL_FORK_DETECT_BLEGATT] - runs));
+    DT_CHECK(SDL_fork_detect.blegatt_due == SDL_FORK_DETECT_NEVER, "the driver is due at %" SDL_PRIu64 " with no family on",
+             SDL_fork_detect.blegatt_due);
+
+    /* Side by side: the body itself, on that state, calls and changes
+       nothing */
+    checks = DT_Count(FAKE_CHECK_WATCHER, -1);
+    listeners = DT_Count(FAKE_ADD_LISTENER, -1);
+    BLEGATT_DetectBody();
+    DT_CHECK(DT_Count(FAKE_CHECK_WATCHER, -1) == checks && DT_Count(FAKE_ADD_LISTENER, -1) == listeners,
+             "the body reached the transport with no family on");
+    DT_CHECK(DT_Joysticks(NULL) == 0 && !blegatt_connections && !SDL_GetAtomicInt(&blegatt_hints_changed) &&
+                 !SDL_GetAtomicInt(&blegatt_new_pending),
+             "the body changed the driver's state with no family on");
+
+    /* With nothing linked, the take takes no lock: it returns while another
+       thread holds blegatt_lock */
+    semaphores[0] = SDL_CreateSemaphore(0);
+    semaphores[1] = SDL_CreateSemaphore(0);
+    if (DT_CHECK(semaphores[0] && semaphores[1], "no semaphores")) {
+        holder = SDL_CreateThread(DT_HoldGattLock, "blegatt-lock-holder", semaphores);
+        if (DT_CHECK(holder != NULL, "no thread to hold blegatt_lock")) {
+            SDL_WaitSemaphore(semaphores[0]);
+            BLEGATT_TakeNewConnections();
+            DT_CHECK(true, "the take returned while blegatt_lock was held");
+            SDL_SignalSemaphore(semaphores[1]);
+            SDL_WaitThread(holder, NULL);
+        }
+    }
+
+    /* A family on: the hint change runs the body, and then only the watcher
+       checks do, one run for each */
+    DT_SetHint(DT_HINT_BLE, "1");
+    if (!DT_CHECK(DT_WaitListener(true, DT_WAIT_MS), "no listener after SDL_JOYSTICK_BLE turned on")) {
+        goto done;
+    }
+    DT_PumpFor(DT_QUIET_MS);
+    DT_GateWindow(SDL_FORK_DETECT_BLEGATT, 2 * BLEGATT_WATCHER_CHECK_MS + DT_QUIET_MS, &runs, &checks);
+    DT_CHECK(checks >= 2 && (int)runs == checks, "the body ran %u times for %d watcher checks while listening", (unsigned int)runs, checks);
+
+    /* Off again: at rest */
+    DT_SetHint(DT_HINT_BLE, "0");
+    DT_CHECK(DT_WaitListener(false, DT_WAIT_MS), "the listener stayed after SDL_JOYSTICK_BLE turned off");
+    DT_PumpFor(DT_QUIET_MS);
+    DT_GateWindow(SDL_FORK_DETECT_BLEGATT, BLEGATT_WATCHER_CHECK_MS + DT_QUIET_MS, &runs, &checks);
+    DT_CHECK(runs == 0 && checks == 0, "the body ran %u times and the watcher was checked %d times after the families went off",
+             (unsigned int)runs, checks);
+
+done:
+    if (semaphores[0]) {
+        SDL_DestroySemaphore(semaphores[0]);
+    }
+    if (semaphores[1]) {
+        SDL_DestroySemaphore(semaphores[1]);
+    }
+    DT_Stop();
+    DT_End();
+}
+
+/* Scenario (5): the Switch 2 driver's DetectDevices runs its body only when
+   a controller is listed or the watcher check is due (hifihedgehog/SDL#57) */
+static void ScenarioDetectGateSwitch2(void)
+{
+    Uint32 runs;
+    int checks, before;
+    Uint64 start;
+
+    DT_Begin("5", "the Switch 2 driver runs its body only when it has work");
+    dt_switch2 = true;
+    if (!DT_Start(NULL, NULL)) {
+        goto done;
+    }
+    if (!DT_CHECK(DT_ListenerPresent(), "the Switch 2 driver added no listener")) {
+        goto done;
+    }
+    DT_PumpFor(DT_QUIET_MS);
+    DT_GateWindow(SDL_FORK_DETECT_SWITCH2, 2 * DT_SW2_WATCHER_CHECK_MS + DT_QUIET_MS, &runs, &checks);
+    DT_CHECK(checks >= 2 && (int)runs == checks, "the body ran %u times for %d watcher checks with no controller", (unsigned int)runs, checks);
+
+    /* Side by side, just after a check: the body on that state checks
+       nothing, since no check is due */
+    before = DT_Count(FAKE_CHECK_WATCHER, -1);
+    start = SDL_GetTicks();
+    while (DT_Count(FAKE_CHECK_WATCHER, -1) == before && !DT_Expired(start, DT_SW2_WATCHER_CHECK_MS + DT_WAIT_MS)) {
+        DT_Pump();
+    }
+    if (DT_CHECK(DT_Count(FAKE_CHECK_WATCHER, -1) == before + 1, "no watcher check came")) {
+        SDL_LockJoysticks();
+        DT_CHECK(SDL_fork_detect.switch2_due == SW2_WatcherChecked() + DT_SW2_WATCHER_CHECK_MS,
+                 "the driver is due at %" SDL_PRIu64 ", %" SDL_PRIu64 " ms after the check", SDL_fork_detect.switch2_due,
+                 SDL_fork_detect.switch2_due - SW2_WatcherChecked());
+        SW2_RunDetectBody();
+        SDL_UnlockJoysticks();
+        DT_CHECK(DT_Count(FAKE_CHECK_WATCHER, -1) == before + 1 && DT_Joysticks(NULL) == 0,
+                 "the body acted just after a check");
+    }
+
+done:
+    DT_Stop();
+    dt_switch2 = false;
+    DT_End();
+}
+
 /* Scenario (2): a Pro Controller the app shuts down (hifihedgehog/SDL#50).
    The shutdown goes out as one command frame and gets no reply. The
    controller sends one more report inside the grace and powers off. When
@@ -8093,6 +8245,18 @@ static void ScenarioSwitch2Shutdown(void)
         goto done;
     }
     joystick = SDL_GetGamepadJoystick(gamepad);
+    /* With a controller listed, every update runs the body
+       (hifihedgehog/SDL#57) */
+    {
+        const Uint32 runs_before = SDL_fork_detect.runs[SDL_FORK_DETECT_SWITCH2];
+        int i;
+
+        for (i = 0; i < 50; ++i) {
+            SDL_UpdateJoysticks();
+        }
+        DT_CHECK(SDL_fork_detect.runs[SDL_FORK_DETECT_SWITCH2] - runs_before == 50, "the body ran %u times in 50 updates with a controller",
+                 (unsigned int)(SDL_fork_detect.runs[SDL_FORK_DETECT_SWITCH2] - runs_before));
+    }
     SDL_memcpy(outer, report, sizeof(outer));
     DT_SW2SetStick(outer, 10, 3500, 600);
     if (DT_SW2Push(__LINE__, SW2_UNIFIED_INPUT, outer, (int)sizeof(outer))) {
@@ -8124,6 +8288,18 @@ static void ScenarioSwitch2Shutdown(void)
     DT_CHECK(DT_SW2CountKind(SW2_EVENT_SESSION_CLOSE) == 1, "the session was closed %d times", DT_SW2CountKind(SW2_EVENT_SESSION_CLOSE));
     SDL_CloseGamepad(gamepad);
     gamepad = NULL;
+
+    /* With the controller gone, only the watcher checks run the body
+       (hifihedgehog/SDL#57) */
+    {
+        Uint32 runs;
+        int checks;
+
+        DT_PumpFor(DT_QUIET_MS);
+        DT_GateWindow(SDL_FORK_DETECT_SWITCH2, DT_SW2_WATCHER_CHECK_MS + DT_QUIET_MS, &runs, &checks);
+        DT_CHECK(checks >= 1 && (int)runs == checks, "the body ran %u times for %d watcher checks after the controller left",
+                 (unsigned int)runs, checks);
+    }
 
     /* Turned on again */
     SW2_Arm(&script);
@@ -8287,6 +8463,8 @@ static const struct
     { 'B', ScenarioQuitWhileFinishing },
     { 'C', ScenarioIgnoreLists },
     { 'D', ScenarioSwitch2WatcherCheck },
+    { '4', ScenarioDetectGateGatt },
+    { '5', ScenarioDetectGateSwitch2 },
     { 'E', ScenarioSwitch2Unified },
     { 'F', ScenarioSwitch2Vertical },
     { 'G', ScenarioSwitch2Console },

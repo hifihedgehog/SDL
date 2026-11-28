@@ -40,6 +40,7 @@
 
 #include "../SDL_sysjoystick.h"
 #include "../../core/windows/SDL_windows.h"
+#include "SDL_forkdetect.h"
 #include "../dji/SDL_dji_tcp_proto.h"
 #include "../serial/SDL_serial_engine.h"
 
@@ -119,7 +120,7 @@ struct joystick_hwdata
 
 static SDL_Mutex *djitcp_lock;
 static char *djitcp_hint;
-static SDL_AtomicInt djitcp_hint_changed;
+#define djitcp_hint_changed (SDL_fork_detect.djitcp_hint_changed)
 static DJITCP_Host *djitcp_hosts;
 
 static HMODULE djitcp_ws2;
@@ -767,10 +768,12 @@ static bool DJITCP_JoystickInit(void)
         return false;
     }
     SDL_AddHintCallback(SDL_HINT_JOYSTICK_DJI_REMOTE_TCP_HOSTS, DJITCP_HintChanged, NULL);
+    SDL_fork_detect.djitcp_due = 0;
     return true;
 }
 
-static void DJITCP_JoystickDetectDevices(void)
+/* The body of DetectDevices as it was before hifihedgehog/SDL#57 */
+static void DJITCP_DetectBody(void)
 {
     DJITCP_Host *host;
 
@@ -785,6 +788,19 @@ static void DJITCP_JoystickDetectDevices(void)
         }
         DJITCP_FlushNotes(host);
     }
+}
+
+/* With no host in the list, the body acts only on its flag, and the list
+   grows only inside the body (DJITCP_ApplyHint). So it runs on every update
+   while a host is listed and when the flag is set (hifihedgehog/SDL#57). */
+static void DJITCP_JoystickDetectDevices(void)
+{
+    if (!SDL_GetAtomicInt(&djitcp_hint_changed) && !SDL_ForkDetect_Due(SDL_fork_detect.djitcp_due)) {
+        return;
+    }
+    ++SDL_fork_detect.runs[SDL_FORK_DETECT_DJITCP];
+    DJITCP_DetectBody();
+    SDL_fork_detect.djitcp_due = djitcp_hosts ? 0 : SDL_FORK_DETECT_NEVER;
 }
 
 static void DJITCP_SendControls(SDL_Joystick *joystick, const SDL_SerialControls *controls, Uint64 timestamp)

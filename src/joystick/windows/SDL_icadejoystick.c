@@ -57,6 +57,7 @@
 #include "../../core/windows/SDL_windows.h"
 #include "../../core/windows/SDL_hid.h"
 #include "SDL_icade_proto.h"
+#include "SDL_forkdetect.h"
 
 #include <dbt.h>
 
@@ -222,6 +223,9 @@ static SDL_Mutex *icade_notes_lock;
 static char icade_notes[ICADE_NOTE_ENTRIES][ICADE_NOTE_LENGTH];
 static int icade_note_count;
 static Uint32 icade_notes_dropped;
+/* 1 while a line or a drop waits, set and cleared under icade_notes_lock and
+   read without it (hifihedgehog/SDL#57) */
+#define icade_notes_pending (SDL_fork_detect.icade_notes_pending)
 
 /* Under the lock */
 static ICADE_Device icade_devices[ICADE_MAX_DEVICES];
@@ -237,10 +241,10 @@ static HMODULE icade_hid; /* This driver's own reference to hid.dll */
 static HidD_GetAttributes_t icade_get_attributes;
 static SDL_Thread *icade_thread;
 static HWND icade_window; /* Set by the thread before it reports ready */
-static SDL_AtomicInt icade_hints_changed;
+#define icade_hints_changed (SDL_fork_detect.icade_hints_changed)
 
 /* Set by the thread, taken by the joystick thread */
-static SDL_AtomicInt icade_presence_changed;
+#define icade_presence_changed (SDL_fork_detect.icade_presence_changed)
 
 /* The driver thread's */
 static ICADE_Keyboard *icade_keyboards;
@@ -277,6 +281,7 @@ static void ICADE_Note(const char *format, ...)
     } else {
         ++icade_notes_dropped;
     }
+    SDL_SetAtomicInt(&icade_notes_pending, 1);
     SDL_UnlockMutex(icade_notes_lock);
 }
 
@@ -288,6 +293,12 @@ static void ICADE_FlushNotes(void)
     Uint32 dropped;
     int count, i;
 
+    /* With the flag at 0 the count and the drops are 0 too, so the lock would
+       find nothing (hifihedgehog/SDL#57). A line queued after this read sets
+       the flag, and the next update takes it. */
+    if (!SDL_GetAtomicInt(&icade_notes_pending)) {
+        return;
+    }
     SDL_LockMutex(icade_notes_lock);
     count = icade_note_count;
     for (i = 0; i < count; ++i) {
@@ -296,6 +307,7 @@ static void ICADE_FlushNotes(void)
     dropped = icade_notes_dropped;
     icade_note_count = 0;
     icade_notes_dropped = 0;
+    SDL_SetAtomicInt(&icade_notes_pending, 0);
     SDL_UnlockMutex(icade_notes_lock);
 
     for (i = 0; i < count; ++i) {
@@ -1177,7 +1189,8 @@ static bool ICADE_JoystickInit(void)
     return true;
 }
 
-static void ICADE_JoystickDetectDevices(void)
+/* The body of DetectDevices as it was before hifihedgehog/SDL#57 */
+static void ICADE_DetectBody(void)
 {
     if (!icade_initialized) {
         return;
@@ -1191,6 +1204,18 @@ static void ICADE_JoystickDetectDevices(void)
         ICADE_CheckPresence(true);
     }
     ICADE_FlushNotes();
+}
+
+/* The body acts only on its three flags, so with all three at 0 it would do
+   nothing (hifihedgehog/SDL#57) */
+static void ICADE_JoystickDetectDevices(void)
+{
+    if (!SDL_GetAtomicInt(&icade_hints_changed) && !SDL_GetAtomicInt(&icade_presence_changed) &&
+        !SDL_GetAtomicInt(&icade_notes_pending)) {
+        return;
+    }
+    ++SDL_fork_detect.runs[SDL_FORK_DETECT_ICADE];
+    ICADE_DetectBody();
 }
 
 static void ICADE_SendState(SDL_Joystick *joystick, Uint16 state, Uint64 timestamp)

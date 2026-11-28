@@ -2844,6 +2844,132 @@ static bool DT_Wanted(const char *only, char id)
     return !only || SDL_strchr(only, id) != NULL;
 }
 
+/* Holds the notes lock until told to let it go */
+static int SDLCALL DT_HoldNotesLock(void *data)
+{
+    SDL_Semaphore **semaphores = (SDL_Semaphore **)data;
+
+    SDL_LockMutex(icade_notes_lock);
+    SDL_SignalSemaphore(semaphores[0]);
+    SDL_WaitSemaphore(semaphores[1]);
+    SDL_UnlockMutex(icade_notes_lock);
+    return 0;
+}
+
+static Uint32 DT_BodyRuns(void)
+{
+    return SDL_fork_detect.runs[SDL_FORK_DETECT_ICADE];
+}
+
+/* Scenario (q): DetectDevices runs its body only when a flag is set
+   (hifihedgehog/SDL#57) */
+static void ScenarioDetectGate(void)
+{
+    SDL_Semaphore *semaphores[2] = { NULL, NULL };
+    SDL_Thread *holder = NULL;
+    Uint32 runs;
+    int lines, joysticks, i;
+
+    DT_Begin("q", "DetectDevices runs its body only when a flag is set");
+    (void)DT_AddUsualDevices();
+    if (!DT_Start(NULL, "0", NULL)) {
+        goto done;
+    }
+    DT_PumpFor(200);
+    DT_CHECK(!SDL_GetAtomicInt(&icade_hints_changed) && !SDL_GetAtomicInt(&icade_presence_changed) &&
+                 !SDL_GetAtomicInt(&icade_notes_pending),
+             "a flag is set at rest");
+
+    /* At rest no update runs the body */
+    runs = DT_BodyRuns();
+    for (i = 0; i < 500; ++i) {
+        SDL_UpdateJoysticks();
+    }
+    DT_CHECK(DT_BodyRuns() == runs, "the body ran %u times in 500 updates at rest", (unsigned int)(DT_BodyRuns() - runs));
+
+    /* Side by side: the body itself, on that state, does nothing */
+    SDL_LockMutex(dt_log_lock);
+    lines = dt_log_count;
+    SDL_UnlockMutex(dt_log_lock);
+    joysticks = DT_Joysticks(NULL, 0);
+    ICADE_DetectBody();
+    SDL_LockMutex(dt_log_lock);
+    DT_CHECK(dt_log_count == lines, "the body logged %d lines at rest", dt_log_count - lines);
+    SDL_UnlockMutex(dt_log_lock);
+    DT_CHECK(DT_Joysticks(NULL, 0) == joysticks, "the body changed the joysticks at rest");
+    DT_CHECK(!SDL_GetAtomicInt(&icade_hints_changed) && !SDL_GetAtomicInt(&icade_presence_changed) &&
+                 !SDL_GetAtomicInt(&icade_notes_pending),
+             "the body set a flag at rest");
+
+    /* With nothing queued, the flush takes no lock: it returns while
+       another thread holds the notes lock */
+    semaphores[0] = SDL_CreateSemaphore(0);
+    semaphores[1] = SDL_CreateSemaphore(0);
+    if (DT_CHECK(semaphores[0] && semaphores[1], "no semaphores")) {
+        holder = SDL_CreateThread(DT_HoldNotesLock, "icade-notes-holder", semaphores);
+        if (DT_CHECK(holder != NULL, "no thread to hold the notes lock")) {
+            SDL_WaitSemaphore(semaphores[0]);
+            ICADE_FlushNotes();
+            DT_CHECK(true, "the flush returned while the notes lock was held");
+            SDL_SignalSemaphore(semaphores[1]);
+            SDL_WaitThread(holder, NULL);
+        }
+    }
+
+    /* A note runs the body once, which logs it */
+    ICADE_Note("iCade: gate test note");
+    DT_CHECK(SDL_GetAtomicInt(&icade_notes_pending) == 1, "a queued note left the flag at 0");
+    runs = DT_BodyRuns();
+    SDL_UpdateJoysticks();
+    DT_CHECK(DT_BodyRuns() == runs + 1, "a note ran the body %u times", (unsigned int)(DT_BodyRuns() - runs));
+    DT_CHECK(DT_LogCount("iCade: gate test note") == 1, "the note was logged %d times", DT_LogCount("iCade: gate test note"));
+    DT_CHECK(!SDL_GetAtomicInt(&icade_notes_pending), "the flush left the flag set");
+    for (i = 0; i < 100; ++i) {
+        SDL_UpdateJoysticks();
+    }
+    DT_CHECK(DT_BodyRuns() == runs + 1, "the body kept running after the note");
+
+    /* So does a drop, which only counts */
+    for (i = 0; i < ICADE_NOTE_ENTRIES + 2; ++i) {
+        ICADE_Note("iCade: gate flood %d", i);
+    }
+    runs = DT_BodyRuns();
+    SDL_UpdateJoysticks();
+    DT_CHECK(DT_BodyRuns() == runs + 1, "the flood ran the body %u times", (unsigned int)(DT_BodyRuns() - runs));
+    DT_CHECK(DT_LogCount("iCade: 2 more messages dropped") == 1, "the drops were logged %d times",
+             DT_LogCount("iCade: 2 more messages dropped"));
+
+    /* So does a presence change, and the flag is taken */
+    SDL_SetAtomicInt(&icade_presence_changed, 1);
+    runs = DT_BodyRuns();
+    SDL_UpdateJoysticks();
+    DT_CHECK(DT_BodyRuns() == runs + 1, "a presence change ran the body %u times", (unsigned int)(DT_BodyRuns() - runs));
+    DT_CHECK(!SDL_GetAtomicInt(&icade_presence_changed), "the presence flag stayed set");
+
+    /* And a hint change, after which the driver comes to rest again */
+    DT_SetHint(DT_HINT_DEVICES, "0x1234/0x5678");
+    DT_CHECK(SDL_GetAtomicInt(&icade_hints_changed) == 1, "the hint change left the flag at 0");
+    runs = DT_BodyRuns();
+    SDL_UpdateJoysticks();
+    DT_CHECK(DT_BodyRuns() >= runs + 1, "a hint change did not run the body");
+    DT_PumpFor(200);
+    runs = DT_BodyRuns();
+    for (i = 0; i < 500; ++i) {
+        SDL_UpdateJoysticks();
+    }
+    DT_CHECK(DT_BodyRuns() == runs, "the body ran %u times in 500 updates after the hint change", (unsigned int)(DT_BodyRuns() - runs));
+
+done:
+    if (semaphores[0]) {
+        SDL_DestroySemaphore(semaphores[0]);
+    }
+    if (semaphores[1]) {
+        SDL_DestroySemaphore(semaphores[1]);
+    }
+    DT_Stop();
+    DT_End();
+}
+
 int main(int argc, char *argv[])
 {
     const char *only = (argc > 1) ? argv[1] : NULL;
@@ -2902,6 +3028,9 @@ int main(int argc, char *argv[])
     }
     if (DT_Wanted(only, 'p')) {
         ScenarioPageOnly();
+    }
+    if (DT_Wanted(only, 'q')) {
+        ScenarioDetectGate();
     }
 
     printf("%s: %d checks, %d failures\n", dt_failures ? "FAILED" : "PASSED", dt_checks, dt_failures);

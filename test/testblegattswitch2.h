@@ -167,6 +167,10 @@ extern int SW2_ServiceLookups(void);
 extern bool SW2_Connected(void);
 /* References the driver holds on the device's objects and its session */
 extern int SW2_References(void);
+/* The driver's DetectDevices body, run once, and the time of its last
+   watcher check (hifihedgehog/SDL#57). With the joystick lock held. */
+extern void SW2_RunDetectBody(void);
+extern Uint64 SW2_WatcherChecked(void);
 /* Value handlers still registered on a characteristic */
 extern int SW2_Registrations(void);
 /* Calls that broke the device's rules: a release too many, a console
