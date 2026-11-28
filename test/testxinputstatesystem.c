@@ -38,7 +38,7 @@
    A7. A Rock Band 3 Pro instrument keeps its extended read.
    C1. Over 2.2 s of updates with the battery unchanged, both post the same
        power state. A queries the battery on every update, and B at most once
-       a second, at least a second apart.
+       a second, its due times at least a second apart.
    C2. A battery change posts on A at the next packet change, and on B at the
        first update after its due time, which is at most a second away.
    C3. A failed battery query reads as no battery on both. */
@@ -81,9 +81,6 @@ static DWORD fake_result = ERROR_SUCCESS;
 static DWORD fake_system_result = ERROR_SUCCESS;
 static XINPUT_BATTERY_INFORMATION_EX fake_battery;
 static DWORD fake_battery_result = ERROR_SUCCESS;
-
-/* When joystick B read the battery, for C1 */
-static Uint64 new_battery_ticks[16];
 
 static DWORD WINAPI FakeGetState(DWORD user, XINPUT_STATE *state)
 {
@@ -153,9 +150,6 @@ static DWORD WINAPI FakeGetStateExtended(DWORD user, SDL_XINPUT_STATE_EXTENDED_V
 
 static DWORD WINAPI FakeGetBattery(DWORD user, BYTE type, XINPUT_BATTERY_INFORMATION_EX *battery)
 {
-    if (counts == &new_counts && counts->battery < SDL_arraysize(new_battery_ticks)) {
-        new_battery_ticks[counts->battery] = SDL_GetTicks();
-    }
     ++counts->battery;
     if (user != 0 || type != BATTERY_DEVTYPE_GAMEPAD) {
         return ERROR_BAD_ARGUMENTS;
@@ -382,6 +376,8 @@ static void TestBattery(void)
     Uint64 start, now, due;
     unsigned updates = 0;
     unsigned old_battery, new_battery;
+    Uint64 dues[16];
+    unsigned ndues = 0;
     DWORD packet = 1000;
     unsigned i;
     int percent;
@@ -399,6 +395,14 @@ static void TestBattery(void)
         Step();
         Compare();
         ++updates;
+        /* The due time each reading sets, now + 1000 at the driver's own
+           tick: a stamp taken in the fake can fall a millisecond later */
+        if (new_counts.battery != new_battery) {
+            new_battery = new_counts.battery;
+            if (ndues < SDL_arraysize(dues)) {
+                dues[ndues++] = hwdata_b.battery_due;
+            }
+        }
         SDL_DelayPrecise(SDL_NS_PER_MS / 2);
     } while (SDL_GetTicks() - start < 2200);
     CHECK(old_counts.battery - old_battery == updates);
@@ -406,8 +410,9 @@ static void TestBattery(void)
     printf("C1: %u updates, battery queries: old code %u, new code %u\n",
            updates, old_counts.battery - old_battery, new_battery);
     CHECK(new_battery >= 2 && new_battery <= 3);
-    for (i = 1; i < new_battery && i < SDL_arraysize(new_battery_ticks); ++i) {
-        CHECK(new_battery_ticks[i] - new_battery_ticks[i - 1] >= 1000);
+    CHECK(ndues == new_battery);
+    for (i = 1; i < ndues; ++i) {
+        CHECK(dues[i] - dues[i - 1] >= 1000);
     }
     CHECK(SDL_GetJoystickPowerInfo(joystick_b, &percent) == SDL_POWERSTATE_ON_BATTERY);
     CHECK(percent == 70);
