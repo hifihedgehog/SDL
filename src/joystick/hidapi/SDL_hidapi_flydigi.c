@@ -96,6 +96,7 @@ typedef struct
     Uint16 firmware_version;
     Uint64 sensor_timestamp_ns; // Simulate onboard clock. Advance by known time step. Nanoseconds.
     Uint64 sensor_timestamp_step_ns; // Based on observed rate of receipt of IMU sensor packets.
+    Uint32 sensor_rate_hz; // The sensor rate the open reports, the rate of the step above
     // Convertion from raw values to meters per second squared.
     float accelScale;
     // Convertion from raw values to radians per second.
@@ -107,6 +108,10 @@ typedef struct
     Uint64 next_status_request;
     Uint64 last_input;
     Uint64 next_reacquire;
+    Uint64 next_info_request; // V1: when to ask again for a device ID the init did not get
+    bool late_identity; // V1: a Get Info reply after the init gave the device ID
+    bool guessed_from_name; // The init found no device ID and guessed the type from the name
+    Uint8 name_type; // That guess
     Uint8 low_frequency_rumble;
     Uint8 high_frequency_rumble;
     Uint8 left_trigger_rumble;
@@ -161,11 +166,20 @@ static void HIDAPI_DriverFlydigi_SetVader3Sensors(SDL_DriverFlydigi_Context *ctx
     ctx->gyroScale[1] = -DEG2RAD(72000.0f);
     ctx->gyroScale[2] = -DEG2RAD(1200.0f);
     ctx->sensor_timestamp_step_ns = ctx->wireless ? SENSOR_INTERVAL_VADER4_PRO_DONGLE_NS : SENSOR_INTERVAL_VADER4_PRO_WIRED_NS;
+    ctx->sensor_rate_hz = ctx->wireless ? SENSOR_INTERVAL_VADER4_PRO_DONGLE_RATE_HZ : SENSOR_INTERVAL_VADER4_PRO_WIRED_RATE_HZ;
 }
 
 static void HIDAPI_DriverFlydigi_UpdateDeviceIdentity(SDL_HIDAPI_Device *device)
 {
     SDL_DriverFlydigi_Context *ctx = (SDL_DriverFlydigi_Context *)device->context;
+
+    /* Start from no capabilities, so that a second pass, after a V1 pad's
+       late Get Info reply, keeps none of the first's (hifihedgehog/SDL#63) */
+    ctx->has_cz = false;
+    ctx->has_lmrm = false;
+    ctx->has_circle = false;
+    ctx->has_trigger_rumble = false;
+    ctx->sensors_supported = false;
 
     Uint8 controller_type = SDL_FLYDIGI_UNKNOWN;
     switch (ctx->deviceID) {
@@ -227,6 +241,12 @@ static void HIDAPI_DriverFlydigi_UpdateDeviceIdentity(SDL_HIDAPI_Device *device)
         controller_type = SDL_FLYDIGI_APEX6;
         break;
     default:
+        /* A second pass reuses the first guess, since the first pass renamed
+           the device (hifihedgehog/SDL#63) */
+        if (ctx->guessed_from_name) {
+            controller_type = ctx->name_type;
+            break;
+        }
         // Try to guess from the name of the controller
         if (SDL_strcasestr(device->name, "VADER") != NULL) {
             if (SDL_strstr(device->name, "VADER2") != NULL) {
@@ -251,6 +271,8 @@ static void HIDAPI_DriverFlydigi_UpdateDeviceIdentity(SDL_HIDAPI_Device *device)
                 controller_type = SDL_FLYDIGI_APEX6;
             }
         }
+        ctx->guessed_from_name = true;
+        ctx->name_type = controller_type;
         break;
     }
     device->guid.data[15] = controller_type;
@@ -258,6 +280,7 @@ static void HIDAPI_DriverFlydigi_UpdateDeviceIdentity(SDL_HIDAPI_Device *device)
     // This is the previous sensor default of 125hz.
     // Override this in the switch statement below based on observed sensor packet rate.
     ctx->sensor_timestamp_step_ns = SDL_NS_PER_SECOND / 125;
+    ctx->sensor_rate_hz = 125;
 
     switch (controller_type) {
     case SDL_FLYDIGI_APEX2:
@@ -273,6 +296,7 @@ static void HIDAPI_DriverFlydigi_UpdateDeviceIdentity(SDL_HIDAPI_Device *device)
         ctx->gyroScale[1] = DEG2RAD(12750.0f);
         ctx->gyroScale[2] = -DEG2RAD(3500.0f);
         ctx->sensor_timestamp_step_ns = ctx->wireless ? SENSOR_INTERVAL_VADER4_PRO_DONGLE_NS : SENSOR_INTERVAL_VADER4_PRO_WIRED_NS;
+        ctx->sensor_rate_hz = ctx->wireless ? SENSOR_INTERVAL_VADER4_PRO_DONGLE_RATE_HZ : SENSOR_INTERVAL_VADER4_PRO_WIRED_RATE_HZ;
         HIDAPI_SetDeviceName(device, "Flydigi Apex 4");
         break;
     case SDL_FLYDIGI_APEX5:
@@ -282,6 +306,7 @@ static void HIDAPI_DriverFlydigi_UpdateDeviceIdentity(SDL_HIDAPI_Device *device)
         ctx->accelScale = SDL_STANDARD_GRAVITY / 4096.0f;
         ctx->gyroScale[0] = DEG2RAD(2000.0f); // Scale is the same for all axis.
         ctx->sensor_timestamp_step_ns = ctx->wireless ? SENSOR_INTERVAL_APEX5_DONGLE_NS : SENSOR_INTERVAL_APEX5_WIRED_NS;
+        ctx->sensor_rate_hz = ctx->wireless ? SENSOR_INTERVAL_APEX5_DONGLE_RATE_HZ : SENSOR_INTERVAL_APEX5_WIRED_RATE_HZ;
         break;
     case SDL_FLYDIGI_APEX6:
         HIDAPI_SetDeviceName(device, "Flydigi Apex 6");
@@ -290,6 +315,7 @@ static void HIDAPI_DriverFlydigi_UpdateDeviceIdentity(SDL_HIDAPI_Device *device)
         ctx->accelScale = SDL_STANDARD_GRAVITY / 4096.0f;
         ctx->gyroScale[0] = DEG2RAD(2000.0f); // Scale is the same for all axis.
         ctx->sensor_timestamp_step_ns = ctx->wireless ? SENSOR_INTERVAL_APEX5_DONGLE_NS : SENSOR_INTERVAL_APEX5_WIRED_NS;
+        ctx->sensor_rate_hz = ctx->wireless ? SENSOR_INTERVAL_APEX5_DONGLE_RATE_HZ : SENSOR_INTERVAL_APEX5_WIRED_RATE_HZ;
         break;
     case SDL_FLYDIGI_VADER2:
         // The Vader 2 controller has sensors, but they're only reported when gyro mouse is enabled
@@ -325,6 +351,7 @@ static void HIDAPI_DriverFlydigi_UpdateDeviceIdentity(SDL_HIDAPI_Device *device)
         ctx->gyroScale[1] = -DEG2RAD(72000.0f);
         ctx->gyroScale[2] = -DEG2RAD(1200.0f);
         ctx->sensor_timestamp_step_ns = ctx->wireless ? SENSOR_INTERVAL_VADER4_PRO_DONGLE_NS : SENSOR_INTERVAL_VADER4_PRO_WIRED_NS;
+        ctx->sensor_rate_hz = ctx->wireless ? SENSOR_INTERVAL_VADER4_PRO_DONGLE_RATE_HZ : SENSOR_INTERVAL_VADER4_PRO_WIRED_RATE_HZ;
         break;
     case SDL_FLYDIGI_VADER5_PRO:
         HIDAPI_SetDeviceName(device, "Flydigi Vader 5 Pro");
@@ -336,6 +363,7 @@ static void HIDAPI_DriverFlydigi_UpdateDeviceIdentity(SDL_HIDAPI_Device *device)
         ctx->accelScale = SDL_STANDARD_GRAVITY / 4096.0f;
         ctx->gyroScale[0] = DEG2RAD(2000.0f); // Scale is the same for all axis.
         ctx->sensor_timestamp_step_ns = SENSOR_INTERVAL_VADER5_PRO_NS;
+        ctx->sensor_rate_hz = SENSOR_INTERVAL_VADER5_PRO_RATE_HZ;
         break;
     default:
         SDL_LogDebug(SDL_LOG_CATEGORY_INPUT, "Unknown FlyDigi controller with ID %d, name '%s'", ctx->deviceID, device->name);
@@ -385,6 +413,44 @@ static int HIDAPI_DriverFlydigi_WritePacket(SDL_HIDAPI_Device *device, const Uin
 }
 
 
+/* A V1 pad's reply to Get Info: a 32-byte report 0x04 with the command
+   echoed in byte 15. A state report is report 0x04 too, with 0xFE in byte 1,
+   and its byte 15 is accelerometer data that can read 0xEC. Space Station
+   matches command replies only in frames without 0xFE there, in
+   DInputProtocol.ParseData (hifihedgehog/SDL#63). */
+static bool HIDAPI_DriverFlydigi_IsInfoReplyV1(const Uint8 *data, int size)
+{
+    return size == 32 && data[0] == 0x04 && data[1] != 0xFE && data[15] == FLYDIGI_V1_GET_INFO_COMMAND;
+}
+
+static void HIDAPI_DriverFlydigi_ReadInfoReplyV1(SDL_HIDAPI_Device *device, const Uint8 *data)
+{
+    SDL_DriverFlydigi_Context *ctx = (SDL_DriverFlydigi_Context *)device->context;
+
+    ctx->deviceID = data[3];
+    ctx->firmware_version = LOAD16(data[9], data[10]);
+
+    char serial[9];
+    (void)SDL_snprintf(serial, sizeof(serial), "%.2x%.2x%.2x%.2x", data[5], data[6], data[7], data[8]);
+    HIDAPI_SetDeviceSerial(device, serial);
+
+    // The Vader 2 with firmware 6.0.4.9 doesn't report the connection state
+    if (ctx->firmware_version >= 0x6400) {
+        switch (data[13]) {
+        case 0:
+            // Wireless connection
+            ctx->wireless = true;
+            break;
+        case 1:
+            // Wired connection
+            ctx->wireless = false;
+            break;
+        default:
+            break;
+        }
+    }
+}
+
 static bool HIDAPI_DriverFlydigi_InitControllerV1(SDL_HIDAPI_Device *device)
 {
     SDL_DriverFlydigi_Context *ctx = (SDL_DriverFlydigi_Context *)device->context;
@@ -411,29 +477,8 @@ static bool HIDAPI_DriverFlydigi_InitControllerV1(SDL_HIDAPI_Device *device)
 #ifdef DEBUG_FLYDIGI_PROTOCOL
             HIDAPI_DumpPacket("Flydigi packet: size = %d", data, size);
 #endif
-            if (size == 32 && data[15] == 236) {
-                ctx->deviceID = data[3];
-                ctx->firmware_version = LOAD16(data[9], data[10]);
-
-                char serial[9];
-                (void)SDL_snprintf(serial, sizeof(serial), "%.2x%.2x%.2x%.2x", data[5], data[6], data[7], data[8]);
-                HIDAPI_SetDeviceSerial(device, serial);
-
-                // The Vader 2 with firmware 6.0.4.9 doesn't report the connection state
-                if (ctx->firmware_version >= 0x6400) {
-                    switch (data[13]) {
-                    case 0:
-                        // Wireless connection
-                        ctx->wireless = true;
-                        break;
-                    case 1:
-                        // Wired connection
-                        ctx->wireless = false;
-                        break;
-                    default:
-                        break;
-                    }
-                }
+            if (HIDAPI_DriverFlydigi_IsInfoReplyV1(data, size)) {
+                HIDAPI_DriverFlydigi_ReadInfoReplyV1(device, data);
 
                 // Done!
                 break;
@@ -738,7 +783,8 @@ static bool HIDAPI_DriverFlydigi_OpenJoystick(SDL_HIDAPI_Device *device, SDL_Joy
     }
 
     if (ctx->sensors_supported) {
-        const float flSensorRate = ctx->wireless ? (float)SENSOR_INTERVAL_VADER4_PRO_DONGLE_RATE_HZ : (float)SENSOR_INTERVAL_VADER4_PRO_WIRED_RATE_HZ;
+        // Each pad's own rate, which its sensor clock steps at (hifihedgehog/SDL#63)
+        const float flSensorRate = (float)ctx->sensor_rate_hz;
         SDL_PrivateJoystickAddSensor(joystick, SDL_SENSOR_GYRO, flSensorRate);
         SDL_PrivateJoystickAddSensor(joystick, SDL_SENSOR_ACCEL, flSensorRate);
     }
@@ -955,15 +1001,56 @@ static void HIDAPI_DriverFlydigi_HandleStatePacketV1(SDL_Joystick *joystick, SDL
     SDL_memcpy(ctx->last_state, data, SDL_min(size, sizeof(ctx->last_state)));
 }
 
-static void HIDAPI_DriverFlydigi_HandlePacketV1(SDL_Joystick *joystick, SDL_DriverFlydigi_Context *ctx, Uint8 *data, int size)
+// Returns whether the report was a state report
+static bool HIDAPI_DriverFlydigi_HandlePacketV1(SDL_Joystick *joystick, SDL_DriverFlydigi_Context *ctx, Uint8 *data, int size)
 {
+    if (HIDAPI_DriverFlydigi_IsInfoReplyV1(data, size)) {
+        /* A reply after the init, to this driver's Get Info or to another
+           program's. The first that gives a device ID is taken
+           (hifihedgehog/SDL#63). */
+        if (ctx->deviceID == 0 && data[3] != 0) {
+            HIDAPI_DriverFlydigi_ReadInfoReplyV1(ctx->device, data);
+            ctx->late_identity = true;
+        }
+        return false;
+    }
+
     if (data[0] != 0x04 || data[1] != 0xFE) {
         // We don't know how to handle this report, ignore it
-        return;
+        return false;
     }
 
     if (joystick) {
         HIDAPI_DriverFlydigi_HandleStatePacketV1(joystick, ctx, data, size);
+    }
+    return true;
+}
+
+/* The init can miss a V1 pad's device ID, as when the receiver is up but
+   its pad is off. The driver then asks again with Get Info, which Space
+   Station sends as its heartbeat (HeartBeatCommandFactory). It asks only
+   while state reports arrive, at most once a second as the V2 status request
+   repeats, and through the rumble thread, so a slow write never holds up an
+   update. Once a reply gives the ID, the joystick connects again, so the app
+   sees the pad's type, name, sensors, firmware and serial, which the open
+   reads (hifihedgehog/SDL#63). */
+static void HIDAPI_DriverFlydigi_UpdateIdentityV1(SDL_HIDAPI_Device *device, bool state_report, Uint64 now)
+{
+    SDL_DriverFlydigi_Context *ctx = (SDL_DriverFlydigi_Context *)device->context;
+    const int INFO_RETRY_MS = 1000;
+
+    if (ctx->late_identity) {
+        ctx->late_identity = false;
+        HIDAPI_DriverFlydigi_UpdateDeviceIdentity(device);
+        if (device->num_joysticks > 0) {
+            HIDAPI_JoystickDisconnected(device, device->joysticks[0]);
+        }
+        ctx->sensors_enabled = false;
+        HIDAPI_JoystickConnected(device, NULL);
+    } else if (ctx->deviceID == 0 && state_report && now >= ctx->next_info_request) {
+        const Uint8 request[] = { FLYDIGI_V1_CMD_REPORT_ID, FLYDIGI_V1_GET_INFO_COMMAND, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+        (void)SDL_HIDAPI_SendRumble(device, request, sizeof(request));
+        ctx->next_info_request = now + INFO_RETRY_MS;
     }
 }
 
@@ -1154,6 +1241,7 @@ static bool HIDAPI_DriverFlydigi_UpdateDevice(SDL_HIDAPI_Device *device)
     Uint8 data[USB_PACKET_LENGTH];
     int size = 0;
     Uint64 now = SDL_GetTicks();
+    bool state_report = false;
 
     if (device->num_joysticks > 0) {
         joystick = SDL_GetJoystickFromID(device->joysticks[0]);
@@ -1182,10 +1270,16 @@ static bool HIDAPI_DriverFlydigi_UpdateDevice(SDL_HIDAPI_Device *device)
         HIDAPI_DumpPacket("Flydigi packet: size = %d", data, size);
 #endif
         if (device->vendor_id == USB_VENDOR_FLYDIGI_V1) {
-            HIDAPI_DriverFlydigi_HandlePacketV1(joystick, ctx, data, size);
+            if (HIDAPI_DriverFlydigi_HandlePacketV1(joystick, ctx, data, size)) {
+                state_report = true;
+            }
         } else {
             HIDAPI_DriverFlydigi_HandlePacketV2(joystick, ctx, data, size, now);
         }
+    }
+
+    if (device->vendor_id == USB_VENDOR_FLYDIGI_V1 && size >= 0) {
+        HIDAPI_DriverFlydigi_UpdateIdentityV1(device, state_report, now);
     }
 
     if (device->vendor_id == USB_VENDOR_FLYDIGI_V2 && joystick) {
