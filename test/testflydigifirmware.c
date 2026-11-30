@@ -46,7 +46,25 @@
    6. Every Apex 4 edition, IDs 84, 86, 87, 92, 93, 102, 103 and 104, is an
       Apex 4 with its scales.
    7. A V1 pad is sent no command but Get Info, so never 0xF5, which with 3
-      or 4 after it starts firmware upgrade on a WCH pad. */
+      or 4 after it starts firmware upgrade on a WCH pad.
+
+   A V1 Get Info reply is report 0x04 with 0xEC in byte 15 and anything but
+   0xFE in byte 1, which marks a state report, whose byte 15 is
+   accelerometer data (Space Station's DInputProtocol.ParseData).
+   8. A state report with 0xEC in byte 15, ahead of the reply at the init,
+      is not taken for it.
+   9. A pad whose ID the init missed is asked again only while state reports
+      arrive, at most once a second, on the rumble thread. Its first reply
+      connects the joystick again as the pad it names, a Vader 3 (28) or an
+      Apex 4 (84), with its buttons, sensors, rate and firmware. Nothing is
+      asked after that, and a later reply changes nothing. A late ID the
+      table lacks keeps the type the init guessed from the name, and sensors
+      the app turned on before stay off until it turns them on again.
+   10. Before the ID comes, a state report with 0xEC in byte 15 changes
+       nothing.
+   11. Each V2 pad reports the sensor rate its sensor clock steps at: the
+       Apex 5 970 Hz wired and 295 Hz wireless, the Apex 6 970 Hz wired, and
+       the Vader 5 Pro 500 Hz. */
 
 #define SDL_MAIN_HANDLED
 #include "testfirmwarefake.h"
@@ -69,7 +87,14 @@ static int info_requests;
 static Uint8 v1_id = 0x13;     /* byte 3, the device ID */
 static Uint8 v1_connection = 1; /* byte 13: 0 the receiver, 1 a cable */
 static bool v1_silent;          /* the pad never answers Get Info */
+static bool v1_decoy;           /* a state report with 0xEC in byte 15 comes first */
 static int v1_other_writes;     /* commands other than Get Info */
+static int v1_info_writes;      /* Get Info requests, answered or not */
+static int v1_async_info_writes; /* those queued on the rumble thread */
+
+/* The V2 pad's info reply */
+static Uint8 v2_id = 0x80;      /* byte 5, the device ID */
+static Uint8 v2_connection;     /* byte 6: 0 wired, 1 wireless */
 
 /* The last gyro and accelerometer post */
 static struct
@@ -110,8 +135,8 @@ static void QueueV2Reply(Uint8 command)
         break;
     case FLYDIGI_V2_GET_INFO_COMMAND:
         ++info_requests;
-        reply[1 + 5] = 0x80;  /* device ID */
-        reply[1 + 6] = 0;     /* wired */
+        reply[1 + 5] = v2_id;
+        reply[1 + 6] = v2_connection;
         reply[1 + 11] = 0x05; /* on battery, level 5 */
         reply[1 + 15] = (Uint8)(scripted_version >> 8);
         reply[1 + 16] = (Uint8)(scripted_version & 0xFF);
@@ -144,11 +169,36 @@ static void QueueV1Info(void)
     Fake_Queue(reply, sizeof(reply));
 }
 
+/* A V1 state report, sticks centered, with these bytes 3 and 15 */
+static void QueueV1State(Uint8 byte3, Uint8 byte15)
+{
+    Uint8 report[32];
+
+    SDL_zeroa(report);
+    report[0] = 0x04;
+    report[1] = 0xFE;
+    report[3] = byte3;
+    report[15] = byte15;
+    report[17] = 0x7F;
+    report[19] = 0x7F;
+    report[21] = 0x7F;
+    report[22] = 0x7F;
+    Fake_Queue(report, sizeof(report));
+}
+
 void Firmware_Respond(const Uint8 *data, int size, bool async)
 {
-    (void)async;
     if (fake_device.vendor_id == USB_VENDOR_FLYDIGI_V1) {
         if (size >= 2 && data[0] == FLYDIGI_V1_CMD_REPORT_ID && data[1] == FLYDIGI_V1_GET_INFO_COMMAND) {
+            ++v1_info_writes;
+            if (async) {
+                ++v1_async_info_writes;
+            }
+            if (v1_decoy) {
+                /* 85 is the Vader 4 Pro, so a state report taken for the
+                   reply shows */
+                QueueV1State(85, FLYDIGI_V1_GET_INFO_COMMAND);
+            }
             if (!v1_silent) {
                 QueueV1Info();
             }
@@ -170,6 +220,8 @@ static bool StartPadNamed(Uint16 vendor, Uint16 product, Uint16 version, const c
     scripted_version = version;
     info_requests = 0;
     v1_other_writes = 0;
+    v1_info_writes = 0;
+    v1_async_info_writes = 0;
     fake_now = 1000;
     SDL_zero(fake_device);
     fake_device.dev = Fake_Handle();
@@ -188,6 +240,9 @@ static bool StartPad(Uint16 vendor, Uint16 product, Uint16 version)
     v1_id = 0x13;
     v1_connection = 1;
     v1_silent = false;
+    v1_decoy = false;
+    v2_id = 0x80;
+    v2_connection = 0;
     return StartPadNamed(vendor, product, version, "Flydigi Controller");
 }
 
@@ -198,6 +253,7 @@ static bool StartV1(Uint8 id, Uint8 connection, Uint16 version, const char *name
     v1_id = id;
     v1_connection = connection;
     v1_silent = silent;
+    v1_decoy = false;
     return StartPadNamed(USB_VENDOR_FLYDIGI_V1, USB_PRODUCT_FLYDIGI_V1_GAMEPAD, version, name);
 }
 
@@ -437,6 +493,244 @@ static void TestModels(void)
     }
 }
 
+/* 8: a state report with 0xEC in byte 15 ahead of the reply at the init */
+static void TestDecoyAtInit(void)
+{
+    fake_scenario = "0xEC in a state report ahead of the reply";
+    v1_id = 28;
+    v1_connection = 1;
+    v1_silent = false;
+    v1_decoy = true;
+    if (!StartPadNamed(USB_VENDOR_FLYDIGI_V1, USB_PRODUCT_FLYDIGI_V1_GAMEPAD, 0x6409, "Flydigi Controller")) {
+        CHECK(false, "the pad did not start: %s", SDL_GetError());
+        Fake_FreeDevice();
+        return;
+    }
+    CHECK(fake_device.guid.data[15] == SDL_FLYDIGI_VADER3, "type %d", fake_device.guid.data[15]);
+    CHECK(SDL_strcmp(fake_device.name, "Flydigi Vader 3") == 0, "named %s", fake_device.name);
+    CHECK(v1_info_writes == 1, "%d Get Info requests", v1_info_writes);
+    if (Fake_OpenRecord()) {
+        CHECK(Reported() == 0x6409, "the open reported 0x%04x", Reported());
+        ExpectSensors("the open", 500.0f);
+    } else {
+        CHECK(false, "the open failed: %s", SDL_GetError());
+    }
+    CHECK(fake_unexpected == 0, "%d unexpected requests", fake_unexpected);
+    Fake_FreeDevice();
+}
+
+/* 9: a device ID that comes only after the init, then the pad it names */
+static void TestLateIdentity(Uint8 id, Uint8 type, const char *model, int nbuttons, float accel_lsb_per_g, float pitch_dps, float yaw_dps, float roll_dps)
+{
+    char name[64];
+    SDL_JoystickID first, second;
+    int i, before;
+
+    (void)SDL_snprintf(name, sizeof(name), "late device ID %d", id);
+    fake_scenario = name;
+    if (!StartV1(id, 0, 0x6409, "Flydigi VADER3", true)) {
+        CHECK(false, "the pad did not start: %s", SDL_GetError());
+        Fake_FreeDevice();
+        return;
+    }
+    CHECK(fake_device.guid.data[15] == SDL_FLYDIGI_VADER3, "type %d at the init", fake_device.guid.data[15]);
+    CHECK(v1_info_writes == 30 && v1_async_info_writes == 0, "%d Get Info requests at the init, %d queued", v1_info_writes, v1_async_info_writes);
+    if (!Fake_OpenRecord()) {
+        CHECK(false, "the open failed: %s", SDL_GetError());
+        Fake_FreeDevice();
+        return;
+    }
+    first = fake_joystick->instance_id;
+    CHECK(fake_joystick->nsensors == 0, "%d sensors at the first open", fake_joystick->nsensors);
+
+    /* No state report, as with the pad off: nothing is asked */
+    for (i = 0; i < 30; ++i) {
+        fake_now += 100;
+        Fake_UpdateDevice();
+    }
+    CHECK(v1_info_writes == 30, "%d Get Info requests with no state report", v1_info_writes - 30);
+
+    /* State reports and no answer: one request a second, each queued */
+    for (i = 0; i <= 30; ++i) {
+        QueueV1Motion();
+        Fake_UpdateDevice();
+        fake_now += 100;
+    }
+    CHECK(v1_info_writes == 34 && v1_async_info_writes == 4, "%d Get Info requests in 3 s of state reports, %d queued",
+          v1_info_writes - 30, v1_async_info_writes);
+    CHECK(fake_device.num_joysticks == 1 && fake_device.joysticks[0] == first, "the joystick changed with no reply");
+
+    /* The pad answers the next request, and its reply comes with the next
+       read */
+    v1_silent = false;
+    fake_now += 1000;
+    QueueV1Motion();
+    Fake_UpdateDevice();
+    CHECK(v1_info_writes == 35 && info_requests == 1, "%d Get Info requests, %d replies", v1_info_writes, info_requests);
+    Fake_UpdateDevice();
+    CHECK(fake_device.num_joysticks == 1 && fake_device.joysticks[0] != first, "the joystick did not connect again");
+    CHECK(Fake_GetJoystickFromID(first) == NULL, "the first joystick is still open");
+    CHECK(fake_device.guid.data[15] == type, "type %d, not %d", fake_device.guid.data[15], type);
+    CHECK(SDL_strcmp(fake_device.name, model) == 0, "named %s", fake_device.name);
+    second = (fake_device.num_joysticks == 1) ? fake_device.joysticks[0] : 0;
+
+    Fake_CloseRecord();
+    if (Fake_OpenRecord()) {
+        CHECK(fake_joystick->nbuttons == nbuttons, "%d buttons, not %d", fake_joystick->nbuttons, nbuttons);
+        CHECK(Reported() == 0x6409, "the second open reported 0x%04x", Reported());
+        ExpectSensors("the second open", 1000.0f);
+        CHECK(EnableSensors(true), "the sensors did not turn on: %s", SDL_GetError());
+        ExpectMotion("a report", accel_lsb_per_g, pitch_dps, yaw_dps, roll_dps);
+
+        /* With the ID known nothing is asked, and a reply naming another pad,
+           to another program's request, changes nothing */
+        before = v1_info_writes;
+        for (i = 0; i < 30; ++i) {
+            QueueV1Motion();
+            Fake_UpdateDevice();
+            fake_now += 100;
+        }
+        v1_id = (id == 28) ? 84 : 28;
+        QueueV1Info();
+        Fake_UpdateDevice();
+        CHECK(v1_info_writes == before, "%d Get Info requests with the ID known", v1_info_writes - before);
+        CHECK(fake_device.num_joysticks == 1 && fake_device.joysticks[0] == second && fake_device.guid.data[15] == type,
+              "a later reply changed the joystick to type %d", fake_device.guid.data[15]);
+    } else {
+        CHECK(false, "the second open failed: %s", SDL_GetError());
+    }
+    CHECK(v1_other_writes == 0, "%d commands other than Get Info", v1_other_writes);
+    CHECK(fake_unexpected == 0, "%d unexpected requests", fake_unexpected);
+    Fake_FreeDevice();
+}
+
+/* Starts a V1 pad that is silent at the init, opens it, and has it answer
+   from then on: it connects again with its ID after two updates */
+static bool StartLate(Uint8 id, const char *name)
+{
+    if (!StartV1(id, 0, 0x6409, name, true)) {
+        CHECK(false, "the pad did not start: %s", SDL_GetError());
+        return false;
+    }
+    if (!Fake_OpenRecord()) {
+        CHECK(false, "the open failed: %s", SDL_GetError());
+        return false;
+    }
+    return true;
+}
+
+static void AnswerLate(void)
+{
+    v1_silent = false;
+    fake_now += 1000;
+    QueueV1Motion();
+    Fake_UpdateDevice();
+    Fake_UpdateDevice();
+}
+
+/* 9: a late ID the table lacks keeps the type the init guessed from the
+   name, since the first pass renamed the device */
+static void TestLateUnknownID(void)
+{
+    SDL_JoystickID first;
+
+    fake_scenario = "late device ID 95, not in the table";
+    if (StartLate(95, "Flydigi VADER3")) {
+        first = fake_joystick->instance_id;
+        AnswerLate();
+        CHECK(fake_device.num_joysticks == 1 && fake_device.joysticks[0] != first, "the joystick did not connect again");
+        CHECK(fake_device.guid.data[15] == SDL_FLYDIGI_VADER3, "type %d", fake_device.guid.data[15]);
+        CHECK(SDL_strcmp(fake_device.name, "Flydigi Vader 3") == 0, "named %s", fake_device.name);
+        Fake_CloseRecord();
+        if (Fake_OpenRecord()) {
+            CHECK(Reported() == 0x6409, "the open reported 0x%04x", Reported());
+            CHECK(fake_joystick->nsensors == 0, "%d sensors", fake_joystick->nsensors);
+            CHECK(fake_joystick->nbuttons == SDL_GAMEPAD_NUM_BASE_FLYDIGI_BUTTONS + 2, "%d buttons", fake_joystick->nbuttons);
+        } else {
+            CHECK(false, "the second open failed: %s", SDL_GetError());
+        }
+    }
+    CHECK(fake_unexpected == 0, "%d unexpected requests", fake_unexpected);
+    Fake_FreeDevice();
+}
+
+/* 9: sensors the app turned on before the ID came stay off on the joystick
+   that connects with it, until the app turns them on there */
+static void TestLateSensorsOff(void)
+{
+    fake_scenario = "late device ID 28 after a Vader 4 Pro guess";
+    if (StartLate(28, "Flydigi VADER4")) {
+        CHECK(fake_device.guid.data[15] == SDL_FLYDIGI_VADER4_PRO, "type %d at the init", fake_device.guid.data[15]);
+        CHECK(EnableSensors(true), "the sensors did not turn on: %s", SDL_GetError());
+        AnswerLate();
+        CHECK(fake_device.guid.data[15] == SDL_FLYDIGI_VADER3, "type %d", fake_device.guid.data[15]);
+        Fake_CloseRecord();
+        if (Fake_OpenRecord()) {
+            SDL_zeroa(motion);
+            QueueV1Motion();
+            Fake_UpdateDevice();
+            CHECK(motion[0].posts == 0 && motion[1].posts == 0, "%d motion posts before the app turned the sensors on",
+                  motion[0].posts + motion[1].posts);
+            CHECK(EnableSensors(true), "the sensors did not turn on: %s", SDL_GetError());
+            ExpectMotion("a report", 4096.0f, -72000.0f, -72000.0f, -1200.0f);
+        } else {
+            CHECK(false, "the second open failed: %s", SDL_GetError());
+        }
+    }
+    CHECK(fake_unexpected == 0, "%d unexpected requests", fake_unexpected);
+    Fake_FreeDevice();
+}
+
+/* 10: before the ID comes, a state report with 0xEC in byte 15 */
+static void TestDecoyLate(void)
+{
+    SDL_JoystickID first;
+
+    fake_scenario = "0xEC in a state report before the ID";
+    if (!StartV1(28, 0, 0x6409, "Flydigi VADER3", true)) {
+        CHECK(false, "the pad did not start: %s", SDL_GetError());
+        Fake_FreeDevice();
+        return;
+    }
+    if (Fake_OpenRecord()) {
+        first = fake_joystick->instance_id;
+        QueueV1State(28, FLYDIGI_V1_GET_INFO_COMMAND);
+        Fake_UpdateDevice();
+        Fake_UpdateDevice();
+        CHECK(fake_device.num_joysticks == 1 && fake_device.joysticks[0] == first, "the joystick connected again");
+        CHECK(Fake_GetJoystickFromID(first) == fake_joystick, "the joystick closed");
+        CHECK(fake_device.guid.data[15] == SDL_FLYDIGI_VADER3 && fake_joystick->nsensors == 0, "type %d, %d sensors",
+              fake_device.guid.data[15], fake_joystick->nsensors);
+    } else {
+        CHECK(false, "the open failed: %s", SDL_GetError());
+    }
+    CHECK(fake_unexpected == 0, "%d unexpected requests", fake_unexpected);
+    Fake_FreeDevice();
+}
+
+/* 11: a V2 pad's sensor rate */
+static void TestV2Rate(Uint16 product, Uint8 id, Uint8 connection, float rate, const char *name)
+{
+    fake_scenario = name;
+    v1_decoy = false;
+    v2_id = id;
+    v2_connection = connection;
+    if (!StartPadNamed(USB_VENDOR_FLYDIGI_V2, product, 0x7150, "Flydigi Controller")) {
+        CHECK(false, "the pad did not start: %s", SDL_GetError());
+        Fake_FreeDevice();
+        return;
+    }
+    /* The status reply arrives with the next update */
+    Fake_UpdateDevice();
+    if (Fake_OpenRecord()) {
+        ExpectSensors("the open", rate);
+    } else {
+        CHECK(false, "the open failed: %s", SDL_GetError());
+    }
+    CHECK(fake_unexpected == 0, "%d unexpected requests", fake_unexpected);
+    Fake_FreeDevice();
+}
+
 int main(int argc, char *argv[])
 {
     (void)argc;
@@ -454,6 +748,18 @@ int main(int argc, char *argv[])
     TestVader3(0, 0x6049, 500.0f, "Vader 3 on the receiver, firmware below 0x6400");
     TestNameOnly();
     TestModels();
+    TestDecoyAtInit();
+    TestLateIdentity(28, (Uint8)SDL_FLYDIGI_VADER3, "Flydigi Vader 3", SDL_GAMEPAD_NUM_BASE_FLYDIGI_BUTTONS + 2,
+                     4096.0f, -72000.0f, -72000.0f, -1200.0f);
+    TestLateIdentity(84, (Uint8)SDL_FLYDIGI_APEX4, "Flydigi Apex 4", SDL_GAMEPAD_NUM_BASE_FLYDIGI_BUTTONS,
+                     800.0f, 12750.0f, 12750.0f, -3500.0f);
+    TestLateUnknownID();
+    TestLateSensorsOff();
+    TestDecoyLate();
+    TestV2Rate(USB_PRODUCT_FLYDIGI_V2_APEX, 128, 0, 970.0f, "Apex 5 wired");
+    TestV2Rate(USB_PRODUCT_FLYDIGI_V2_APEX, 128, 1, 295.0f, "Apex 5 wireless");
+    TestV2Rate(USB_PRODUCT_FLYDIGI_V2_APEX6, 149, 0, 970.0f, "Apex 6 wired");
+    TestV2Rate(USB_PRODUCT_FLYDIGI_V2_VADER, 130, 1, 500.0f, "Vader 5 Pro wireless");
 
     SDL_Quit();
     return Fake_Finish("testflydigifirmware");
