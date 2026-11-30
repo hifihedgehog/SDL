@@ -26,17 +26,72 @@
    (HIDAPI_DriverFlydigi_HandleStatusResponse).
 
    1. A Vader 5 Pro on V2 with firmware 0x7150 opens with 0x7150.
-   2. A V1 pad with firmware 0x6409 opens with 0x6409. */
+   2. A V1 pad with firmware 0x6409 opens with 0x6409.
+
+   Motion on V1 pads, hifihedgehog/SDL#63. A V1 input report is report 0x04,
+   0xFE, with the accelerometer in bytes 11 to 16, gyro yaw in bytes 18 and
+   20, pitch in 26 and 27 and roll in 29 and 30, each int16 little-endian, as
+   the driver reads them (HIDAPI_DriverFlydigi_HandleStatePacketV1) and as
+   Flydigi's Space Station copies them (DataUtils.FormateDSModeData). Each
+   axis gets its own value, so a swapped axis or a wrong sign shows.
+   3. A Vader 3, device ID 28, has a gyro and an accelerometer at 500 Hz on
+      a cable and 1000 Hz on the receiver, posts motion at the Vader 3 Pro's
+      gyro scales and 4096 per g, and its sensor clock advances by its rate.
+      With firmware below 0x6400 the driver does not read the connection
+      byte, so the receiver runs at the cable's rate.
+   4. A pad that never answers Get Info and calls itself "Flydigi VADER3",
+      as an Apex 4's receiver does, is named a Vader 3 and has no sensors.
+   5. The Vader 3 Pro, IDs 80, 81 and 88, posts motion at 4096 per g. The
+      Vader 4 Pro, ID 85, keeps 256 per g.
+   6. Every Apex 4 edition, IDs 84, 86, 87, 92, 93, 102, 103 and 104, is an
+      Apex 4 with its scales.
+   7. A V1 pad is sent no command but Get Info, so never 0xF5, which with 3
+      or 4 after it starts firmware upgrade on a WCH pad. */
 
 #define SDL_MAIN_HANDLED
 #include "testfirmwarefake.h"
 
+/* What the driver posts on its sensors */
+static void Motion_SendJoystickSensor(Uint64 timestamp, SDL_Joystick *stick, SDL_SensorType type, Uint64 sensor_timestamp, const float *data, int num_values);
+#undef SDL_SendJoystickSensor
+#define SDL_SendJoystickSensor Motion_SendJoystickSensor
+
 #include "../src/joystick/hidapi/SDL_hidapi_flydigi.c"
+
+#undef SDL_SendJoystickSensor
 
 #define V2_REPLY_REPORT_ID 0x04
 
 static Uint16 scripted_version;
 static int info_requests;
+
+/* The V1 pad's Get Info reply, and whether it gives one */
+static Uint8 v1_id = 0x13;     /* byte 3, the device ID */
+static Uint8 v1_connection = 1; /* byte 13: 0 the receiver, 1 a cable */
+static bool v1_silent;          /* the pad never answers Get Info */
+static int v1_other_writes;     /* commands other than Get Info */
+
+/* The last gyro and accelerometer post */
+static struct
+{
+    int posts;
+    Uint64 sensor_timestamp;
+    float values[3];
+} motion[2];
+
+static void Motion_SendJoystickSensor(Uint64 timestamp, SDL_Joystick *stick, SDL_SensorType type, Uint64 sensor_timestamp, const float *data, int num_values)
+{
+    const int i = (type == SDL_SENSOR_GYRO) ? 0 : 1;
+    int k;
+
+    (void)timestamp;
+    (void)stick;
+    ++motion[i].posts;
+    motion[i].sensor_timestamp = sensor_timestamp;
+    for (k = 0; k < 3 && k < num_values; ++k) {
+        motion[i].values[k] = data[k];
+    }
+}
 
 /* A V2 reply, the report ID first: after it, data[i] is reply[i + 1] */
 static void QueueV2Reply(Uint8 command)
@@ -76,14 +131,14 @@ static void QueueV1Info(void)
 
     SDL_zeroa(reply);
     reply[0] = 0x04;
-    reply[3] = 0x13; /* device ID */
+    reply[3] = v1_id;
     reply[5] = 0x12;  /* serial */
     reply[6] = 0x34;
     reply[7] = 0x56;
     reply[8] = 0x78;
     reply[9] = (Uint8)(scripted_version & 0xFF);
     reply[10] = (Uint8)(scripted_version >> 8);
-    reply[13] = 1; /* wired */
+    reply[13] = v1_connection;
     reply[15] = FLYDIGI_V1_GET_INFO_COMMAND;
     ++info_requests;
     Fake_Queue(reply, sizeof(reply));
@@ -94,7 +149,11 @@ void Firmware_Respond(const Uint8 *data, int size, bool async)
     (void)async;
     if (fake_device.vendor_id == USB_VENDOR_FLYDIGI_V1) {
         if (size >= 2 && data[0] == FLYDIGI_V1_CMD_REPORT_ID && data[1] == FLYDIGI_V1_GET_INFO_COMMAND) {
-            QueueV1Info();
+            if (!v1_silent) {
+                QueueV1Info();
+            }
+        } else {
+            ++v1_other_writes;
         }
         return;
     }
@@ -105,15 +164,16 @@ void Firmware_Respond(const Uint8 *data, int size, bool async)
     }
 }
 
-static bool StartPad(Uint16 vendor, Uint16 product, Uint16 version)
+static bool StartPadNamed(Uint16 vendor, Uint16 product, Uint16 version, const char *name)
 {
     Fake_Reset();
     scripted_version = version;
     info_requests = 0;
+    v1_other_writes = 0;
     fake_now = 1000;
     SDL_zero(fake_device);
     fake_device.dev = Fake_Handle();
-    fake_device.name = SDL_strdup("Flydigi Controller");
+    fake_device.name = SDL_strdup(name);
     fake_device.path = SDL_strdup("fake");
     fake_device.vendor_id = vendor;
     fake_device.product_id = product;
@@ -121,6 +181,24 @@ static bool StartPad(Uint16 vendor, Uint16 product, Uint16 version)
     fake_device.guid = SDL_CreateJoystickGUID(SDL_HARDWARE_BUS_USB, vendor, product, 0, NULL, fake_device.name, 'h', 0);
     fake_device.driver = &SDL_HIDAPI_DriverFlydigi;
     return Fake_InitDevice();
+}
+
+static bool StartPad(Uint16 vendor, Uint16 product, Uint16 version)
+{
+    v1_id = 0x13;
+    v1_connection = 1;
+    v1_silent = false;
+    return StartPadNamed(vendor, product, version, "Flydigi Controller");
+}
+
+/* A V1 pad that reports device ID id, on the receiver (connection 0) or a
+   cable (1), or with silent never answers Get Info */
+static bool StartV1(Uint8 id, Uint8 connection, Uint16 version, const char *name, bool silent)
+{
+    v1_id = id;
+    v1_connection = connection;
+    v1_silent = silent;
+    return StartPadNamed(USB_VENDOR_FLYDIGI_V1, USB_PRODUCT_FLYDIGI_V1_GAMEPAD, version, name);
 }
 
 static Uint16 Reported(void)
@@ -171,6 +249,194 @@ static void TestV1(void)
     Fake_FreeDevice();
 }
 
+/* The scripted motion, each axis its own value. No low byte is 0xEC, the
+   Get Info echo in byte 15. */
+#define MOTION_AX    4096
+#define MOTION_AY    (-2048)
+#define MOTION_AZ    1024
+#define MOTION_YAW   (-200)
+#define MOTION_PITCH 300
+#define MOTION_ROLL  12000
+
+static void QueueV1Motion(void)
+{
+    static const Sint16 ax = MOTION_AX, ay = MOTION_AY, az = MOTION_AZ;
+    static const Sint16 yaw = MOTION_YAW, pitch = MOTION_PITCH, roll = MOTION_ROLL;
+    Uint8 report[32];
+
+    SDL_zeroa(report);
+    report[0] = 0x04;
+    report[1] = 0xFE;
+    report[11] = (Uint8)(ax & 0xFF);
+    report[12] = (Uint8)((ax >> 8) & 0xFF);
+    report[13] = (Uint8)(ay & 0xFF);
+    report[14] = (Uint8)((ay >> 8) & 0xFF);
+    report[15] = (Uint8)(az & 0xFF);
+    report[16] = (Uint8)((az >> 8) & 0xFF);
+    report[17] = 0x7F; /* left stick X, centered */
+    report[18] = (Uint8)(yaw & 0xFF);
+    report[19] = 0x7F; /* left stick Y */
+    report[20] = (Uint8)((yaw >> 8) & 0xFF);
+    report[21] = 0x7F; /* right stick */
+    report[22] = 0x7F;
+    report[26] = (Uint8)(pitch & 0xFF);
+    report[27] = (Uint8)((pitch >> 8) & 0xFF);
+    report[29] = (Uint8)(roll & 0xFF);
+    report[30] = (Uint8)((roll >> 8) & 0xFF);
+    Fake_Queue(report, sizeof(report));
+}
+
+static bool Near(float a, float b)
+{
+    return SDL_fabsf(a - b) <= 1e-4f * SDL_max(1.0f, SDL_fabsf(b));
+}
+
+static bool EnableSensors(bool enabled)
+{
+    bool result;
+
+    SDL_LockJoysticks();
+    result = SDL_HIDAPI_DriverFlydigi.SetJoystickSensorsEnabled(&fake_device, fake_joystick, enabled);
+    SDL_UnlockJoysticks();
+    return result;
+}
+
+/* One report of the scripted motion, and what the driver posted for it at
+   these scales: LSB per g, and the degrees per second INT16_MAX stands for
+   on each gyro axis, negative for an inverted axis */
+static void ExpectMotion(const char *what, float accel_lsb_per_g, float pitch_dps, float yaw_dps, float roll_dps)
+{
+    const float g = SDL_STANDARD_GRAVITY;
+    const float pitch = MOTION_PITCH * DEG2RAD(pitch_dps) / 32767.0f;
+    const float yaw = MOTION_YAW * DEG2RAD(yaw_dps) / 32767.0f;
+    const float roll = MOTION_ROLL * DEG2RAD(roll_dps) / 32767.0f;
+
+    SDL_zeroa(motion);
+    QueueV1Motion();
+    Fake_UpdateDevice();
+    CHECK(motion[0].posts == 1 && motion[1].posts == 1, "%s: %d gyro and %d accelerometer posts", what, motion[0].posts, motion[1].posts);
+    CHECK(Near(motion[0].values[0], pitch) && Near(motion[0].values[1], yaw) && Near(motion[0].values[2], roll),
+          "%s: gyro %f %f %f, not %f %f %f", what, motion[0].values[0], motion[0].values[1], motion[0].values[2], pitch, yaw, roll);
+    CHECK(Near(motion[1].values[0], -MOTION_AX * g / accel_lsb_per_g) && Near(motion[1].values[1], MOTION_AZ * g / accel_lsb_per_g) &&
+              Near(motion[1].values[2], MOTION_AY * g / accel_lsb_per_g),
+          "%s: accelerometer %f %f %f, not %f %f %f", what, motion[1].values[0], motion[1].values[1], motion[1].values[2],
+          -MOTION_AX * g / accel_lsb_per_g, MOTION_AZ * g / accel_lsb_per_g, MOTION_AY * g / accel_lsb_per_g);
+}
+
+/* The open's two sensors at rate, gyro then accelerometer */
+static void ExpectSensors(const char *what, float rate)
+{
+    CHECK(fake_joystick->nsensors == 2 && fake_joystick->sensors[0].type == SDL_SENSOR_GYRO &&
+              fake_joystick->sensors[1].type == SDL_SENSOR_ACCEL,
+          "%s: %d sensors", what, fake_joystick->nsensors);
+    if (fake_joystick->nsensors == 2) {
+        CHECK(fake_joystick->sensors[0].rate == rate && fake_joystick->sensors[1].rate == rate, "%s: sensor rates %f and %f, not %f",
+              what, fake_joystick->sensors[0].rate, fake_joystick->sensors[1].rate, rate);
+    }
+}
+
+/* 3: the Vader 3 */
+static void TestVader3(Uint8 connection, Uint16 version, float rate, const char *name)
+{
+    fake_scenario = name;
+    if (!StartV1(28, connection, version, "Flydigi Controller", false)) {
+        CHECK(false, "the pad did not start: %s", SDL_GetError());
+        Fake_FreeDevice();
+        return;
+    }
+    CHECK(fake_device.guid.data[15] == SDL_FLYDIGI_VADER3, "type %d", fake_device.guid.data[15]);
+    CHECK(SDL_strcmp(fake_device.name, "Flydigi Vader 3") == 0, "named %s", fake_device.name);
+    if (Fake_OpenRecord()) {
+        ExpectSensors("the open", rate);
+        CHECK(EnableSensors(true), "the sensors did not turn on: %s", SDL_GetError());
+        ExpectMotion("the first report", 4096.0f, -72000.0f, -72000.0f, -1200.0f);
+        CHECK(motion[0].sensor_timestamp == 0 && motion[1].sensor_timestamp == 0, "the first report's sensor time %llu",
+              (unsigned long long)motion[0].sensor_timestamp);
+        ExpectMotion("the second report", 4096.0f, -72000.0f, -72000.0f, -1200.0f);
+        CHECK(motion[0].sensor_timestamp == (Uint64)(SDL_NS_PER_SECOND / (Uint64)rate),
+              "the second report's sensor time %llu", (unsigned long long)motion[0].sensor_timestamp);
+        CHECK(EnableSensors(false), "the sensors did not turn off");
+        SDL_zeroa(motion);
+        QueueV1Motion();
+        Fake_UpdateDevice();
+        CHECK(motion[0].posts == 0 && motion[1].posts == 0, "posts with the sensors off");
+    } else {
+        CHECK(false, "the open failed: %s", SDL_GetError());
+    }
+    CHECK(v1_other_writes == 0, "%d commands other than Get Info", v1_other_writes);
+    CHECK(fake_unexpected == 0, "%d unexpected requests", fake_unexpected);
+    Fake_FreeDevice();
+}
+
+/* 4: a name with no device ID */
+static void TestNameOnly(void)
+{
+    fake_scenario = "no Get Info reply, Flydigi VADER3";
+    if (!StartV1(28, 0, 0x6409, "Flydigi VADER3", true)) {
+        CHECK(false, "the pad did not start: %s", SDL_GetError());
+        Fake_FreeDevice();
+        return;
+    }
+    CHECK(info_requests == 0, "%d Get Info replies", info_requests);
+    CHECK(fake_device.guid.data[15] == SDL_FLYDIGI_VADER3, "type %d", fake_device.guid.data[15]);
+    if (Fake_OpenRecord()) {
+        CHECK(fake_joystick->nsensors == 0, "%d sensors", fake_joystick->nsensors);
+        CHECK(!EnableSensors(true), "the sensors turned on");
+        SDL_zeroa(motion);
+        QueueV1Motion();
+        Fake_UpdateDevice();
+        CHECK(motion[0].posts == 0 && motion[1].posts == 0, "%d motion posts", motion[0].posts + motion[1].posts);
+    } else {
+        CHECK(false, "the open failed: %s", SDL_GetError());
+    }
+    CHECK(v1_other_writes == 0, "%d commands other than Get Info", v1_other_writes);
+    CHECK(fake_unexpected == 0, "%d unexpected requests", fake_unexpected);
+    Fake_FreeDevice();
+}
+
+/* A V1 pad with device ID id: its type, its name, and its motion at these
+   scales */
+static void TestModel(Uint8 id, Uint8 type, const char *model, float accel_lsb_per_g, float pitch_dps, float yaw_dps, float roll_dps)
+{
+    char name[64];
+
+    (void)SDL_snprintf(name, sizeof(name), "device ID %d, %s", id, model);
+    fake_scenario = name;
+    if (!StartV1(id, 1, 0x6409, "Flydigi Controller", false)) {
+        CHECK(false, "the pad did not start: %s", SDL_GetError());
+        Fake_FreeDevice();
+        return;
+    }
+    CHECK(fake_device.guid.data[15] == type, "type %d, not %d", fake_device.guid.data[15], type);
+    CHECK(SDL_strcmp(fake_device.name, model) == 0, "named %s", fake_device.name);
+    if (Fake_OpenRecord()) {
+        ExpectSensors("the open", 500.0f);
+        CHECK(EnableSensors(true), "the sensors did not turn on: %s", SDL_GetError());
+        ExpectMotion("a report", accel_lsb_per_g, pitch_dps, yaw_dps, roll_dps);
+    } else {
+        CHECK(false, "the open failed: %s", SDL_GetError());
+    }
+    CHECK(v1_other_writes == 0, "%d commands other than Get Info", v1_other_writes);
+    CHECK(fake_unexpected == 0, "%d unexpected requests", fake_unexpected);
+    Fake_FreeDevice();
+}
+
+/* 5 and 6: the Vader 3 Pro, the Vader 4 Pro and the Apex 4 editions */
+static void TestModels(void)
+{
+    static const Uint8 vader3_pro[] = { 80, 81, 88 };
+    static const Uint8 apex4[] = { 84, 86, 87, 92, 93, 102, 103, 104 };
+    size_t i;
+
+    for (i = 0; i < SDL_arraysize(vader3_pro); ++i) {
+        TestModel(vader3_pro[i], (Uint8)SDL_FLYDIGI_VADER3_PRO, "Flydigi Vader 3 Pro", 4096.0f, -72000.0f, -72000.0f, -1200.0f);
+    }
+    TestModel(85, (Uint8)SDL_FLYDIGI_VADER4_PRO, "Flydigi Vader 4 Pro", 256.0f, -72000.0f, -72000.0f, -1200.0f);
+    for (i = 0; i < SDL_arraysize(apex4); ++i) {
+        TestModel(apex4[i], (Uint8)SDL_FLYDIGI_APEX4, "Flydigi Apex 4", 800.0f, 12750.0f, 12750.0f, -3500.0f);
+    }
+}
+
 int main(int argc, char *argv[])
 {
     (void)argc;
@@ -183,6 +449,11 @@ int main(int argc, char *argv[])
 
     TestV2();
     TestV1();
+    TestVader3(1, 0x6409, 500.0f, "Vader 3 on a cable");
+    TestVader3(0, 0x6409, 1000.0f, "Vader 3 on the receiver");
+    TestVader3(0, 0x6049, 500.0f, "Vader 3 on the receiver, firmware below 0x6400");
+    TestNameOnly();
+    TestModels();
 
     SDL_Quit();
     return Fake_Finish("testflydigifirmware");
