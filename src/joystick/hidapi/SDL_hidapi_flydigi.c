@@ -147,6 +147,22 @@ static bool HIDAPI_DriverFlydigi_IsSupportedDevice(SDL_HIDAPI_Device *device, co
     return false;
 }
 
+/* The sensors of the Vader 3 and the Vader 3 Pro, which Flydigi's Space
+   Station builds with one factory, GenerateControllerVader3, and reads from
+   the same report bytes (hifihedgehog/SDL#63). The accelerometer reads 4096
+   per g, as fishchev measured on a Vader 3 Pro (vader-3-pro-gyro). The gyro
+   scales and packet rates are the Vader 4 Pro's, estimated with
+   testcontroller. */
+static void HIDAPI_DriverFlydigi_SetVader3Sensors(SDL_DriverFlydigi_Context *ctx)
+{
+    ctx->sensors_supported = true;
+    ctx->accelScale = SDL_STANDARD_GRAVITY / 4096.0f;
+    ctx->gyroScale[0] = -DEG2RAD(72000.0f);
+    ctx->gyroScale[1] = -DEG2RAD(72000.0f);
+    ctx->gyroScale[2] = -DEG2RAD(1200.0f);
+    ctx->sensor_timestamp_step_ns = ctx->wireless ? SENSOR_INTERVAL_VADER4_PRO_DONGLE_NS : SENSOR_INTERVAL_VADER4_PRO_WIRED_NS;
+}
+
 static void HIDAPI_DriverFlydigi_UpdateDeviceIdentity(SDL_HIDAPI_Device *device)
 {
     SDL_DriverFlydigi_Context *ctx = (SDL_DriverFlydigi_Context *)device->context;
@@ -162,6 +178,14 @@ static void HIDAPI_DriverFlydigi_UpdateDeviceIdentity(SDL_HIDAPI_Device *device)
         controller_type = SDL_FLYDIGI_APEX3;
         break;
     case 84:
+    case 86:
+    case 87:
+    case 92:
+    case 93:
+    case 102:
+    case 103:
+    case 104:
+        // The Apex 4 and its editions, Space Station's DeviceType K2 to K2SRS (hifihedgehog/SDL#63)
         controller_type = SDL_FLYDIGI_APEX4;
         break;
     case 20:
@@ -177,6 +201,8 @@ static void HIDAPI_DriverFlydigi_UpdateDeviceIdentity(SDL_HIDAPI_Device *device)
         break;
     case 80:
     case 81:
+    case 88:
+        // Space Station's DeviceType F3P, F3POnePiece and F3PEva (hifihedgehog/SDL#63)
         controller_type = SDL_FLYDIGI_VADER3_PRO;
         break;
     case 85:
@@ -277,16 +303,17 @@ static void HIDAPI_DriverFlydigi_UpdateDeviceIdentity(SDL_HIDAPI_Device *device)
     case SDL_FLYDIGI_VADER3:
         HIDAPI_SetDeviceName(device, "Flydigi Vader 3");
         ctx->has_cz = true;
+        /* Motion only for a pad that reported device ID 28. A pad whose ID
+           query failed is named from its product string, and the receiver an
+           Apex 4 uses also calls itself "Flydigi VADER3" (hifihedgehog/SDL#63). */
+        if (ctx->deviceID == 28) {
+            HIDAPI_DriverFlydigi_SetVader3Sensors(ctx);
+        }
         break;
     case SDL_FLYDIGI_VADER3_PRO:
         HIDAPI_SetDeviceName(device, "Flydigi Vader 3 Pro");
         ctx->has_cz = true;
-        ctx->sensors_supported = true;
-        ctx->accelScale = SDL_STANDARD_GRAVITY / 256.0f;
-        ctx->gyroScale[0] = -DEG2RAD(72000.0f);
-        ctx->gyroScale[1] = -DEG2RAD(72000.0f);
-        ctx->gyroScale[2] = -DEG2RAD(1200.0f);
-        ctx->sensor_timestamp_step_ns = ctx->wireless ? SENSOR_INTERVAL_VADER4_PRO_DONGLE_NS : SENSOR_INTERVAL_VADER4_PRO_WIRED_NS;
+        HIDAPI_DriverFlydigi_SetVader3Sensors(ctx);
         break;
     case SDL_FLYDIGI_VADER4_PRO:
         HIDAPI_SetDeviceName(device, "Flydigi Vader 4 Pro");
