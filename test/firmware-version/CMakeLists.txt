@@ -7,7 +7,9 @@ project(SDLFirmwareVersionTests LANGUAGES C CXX)
 # runs against a scripted controller inside a real static SDL, whose joystick
 # core and hints it uses. No HID device opens and SDL's HID layer never
 # starts. The XInput driver and its lookup in GameInput's device information
-# (#44) run against scripted XInput slots and a scripted GameInput.
+# (#44) run against scripted XInput slots and a scripted GameInput. The
+# 2015 Steam Controller driver's rumble (#64) writes its touchpad pulses to
+# a recorder.
 if(NOT WIN32 OR NOT CMAKE_C_COMPILER_ID STREQUAL "MSVC" OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
     message(FATAL_ERROR "The firmware version tests require native MSVC for 64-bit Windows.")
 endif()
@@ -85,7 +87,7 @@ add_library(testfirmwarefake OBJECT "${FIRMWARE_TESTS}/testfirmwarefake.c")
 # - Before the link, CheckSystem.cmake reads the test object's and the fake's
 #   symbol tables and fails the build when either still imports a function
 #   that reaches a HID device.
-set(FIRMWARE_TEST_NAMES gip xboxone switch flydigi ps5)
+set(FIRMWARE_TEST_NAMES gip xboxone switch flydigi ps5 steam)
 foreach(name IN LISTS FIRMWARE_TEST_NAMES)
     add_library(test${name}firmware_main OBJECT "${FIRMWARE_TESTS}/test${name}firmware.c")
     add_executable(test${name}firmware $<TARGET_OBJECTS:test${name}firmware_main> $<TARGET_OBJECTS:testfirmwarefake>)
@@ -151,7 +153,7 @@ foreach(target IN LISTS FIRMWARE_OBJECTS)
     endif()
 endforeach()
 foreach(target IN ITEMS testfirmwarefake testgipfirmware_main testxboxonefirmware_main testswitchfirmware_main testflydigifirmware_main testps5firmware_main
-                        testxinputfirmware_main testxinputfirmware_gameinput)
+                        teststeamfirmware_main testxinputfirmware_main testxinputfirmware_gameinput)
     target_compile_definitions(${target} PRIVATE USING_GENERATED_CONFIG_H SDL_STATIC_LIB)
     target_include_directories(${target} PRIVATE
         "${FIRMWARE_SDL_ROOT}/src"

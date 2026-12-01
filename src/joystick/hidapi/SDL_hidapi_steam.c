@@ -1326,29 +1326,40 @@ static bool HIDAPI_DriverSteam_OpenJoystick(SDL_HIDAPI_Device *device, SDL_Joyst
 /* The 2015 Steam Controller has no rumble motors. Rumble renders as sustained
    ID_TRIGGER_HAPTIC_PULSE (0x8F) trains on the two touchpad haptic actuators,
    the same emulation Steam Input uses (hifihedgehog/SDL#23, PadForge#261).
-   Wire format per MsgFireHapticPulse (steam/controller_structs.h), confirmed
-   by SteamControllerSinger (main.cpp, full 64-byte USB feature payload) and
-   sc-controller (sc_dongle.py, '<BBBHHH' pack): report id 0, then
-   {0x8f, 0x07, which_pad, on_us16, off_us16, count16} little-endian, with
-   0x01 = left pad, 0x00 = right, and 0x7FFF the sustain-until-replaced count
-   both references use. The low-frequency motor image renders on the LEFT pad
-   and high on the RIGHT, matching SDL's combined Joy-Con convention.
+   Wire format per MsgFireHapticPulse (steam/controller_structs.h): report
+   id 0, then {0x8f, 0x0a, which_pad, on_us16, off_us16, count16, dBgain16,
+   priority} little-endian, with 0x01 = left pad, 0x00 = right, and 0x7FFF
+   the sustain-until-replaced count SteamControllerSinger and
+   SteamHapticsSinger use (main.cpp). This driver sent only the first seven
+   payload bytes, with length 0x07, as sc-controller (sc_dongle.py) does,
+   so the gain bytes went out as zeros (hifihedgehog/SDL#64). The
+   low-frequency motor image renders on the LEFT pad and high on the RIGHT,
+   matching SDL's combined Joy-Con convention.
    Intensity maps to duty cycle against a fixed per-side carrier, capped at
    50%. The carriers are bench-tunable constants; the structure is not. */
 #define STEAM_RUMBLE_LEFT_PERIOD_US  15000 // ~67 Hz carrier, low-frequency image
 #define STEAM_RUMBLE_RIGHT_PERIOD_US 7500  // ~133 Hz carrier, high-frequency image
 #define STEAM_RUMBLE_SUSTAIN_COUNT   0x7FFF
-#define STEAM_RUMBLE_BLOB_SIZE       10 // report id + {0x8f, 0x07, pad, on16, off16, count16}
+/* The pulse gain in decibels. Linux hid-steam documents the 0x8F gain as
+   "measured in decibels, ranging from -24 to +6" (drivers/hid/hid-steam.c,
+   steam_haptic_pulse), so this is its top. hid-steam sends it as one byte
+   after the count, with length 0x08, and Valve's struct as a short with a
+   priority byte after it. 06 00 00 reads +6 dB at normal priority either
+   way (hifihedgehog/SDL#64). */
+#define STEAM_RUMBLE_GAIN_DB         6
+#define STEAM_RUMBLE_BLOB_SIZE       13 // report id + {0x8f, 0x0a, pad, on16, off16, count16, dBgain16, priority}
 
 static void BuildHapticPulseCommand(Uint8 *blob, Uint8 which_pad, Uint32 on_us, Uint32 period_us)
 {
     // Zero intensity sends the stop form: zero durations, zero count.
     Uint32 off_us = (on_us > 0) ? (period_us - on_us) : 0;
     Uint16 count = (on_us > 0) ? STEAM_RUMBLE_SUSTAIN_COUNT : 0;
+    // The gain is a signed short, sent as its two's-complement bytes
+    Uint16 gain = (Uint16)(Sint16)STEAM_RUMBLE_GAIN_DB;
 
     blob[0] = 0; // report number
     blob[1] = ID_TRIGGER_HAPTIC_PULSE;
-    blob[2] = 0x07; // payload length: which_pad + pulse_duration + pulse_interval + pulse_count
+    blob[2] = 0x0A; // payload length: which_pad + pulse_duration + pulse_interval + pulse_count + dBgain + priority
     blob[3] = which_pad;
     blob[4] = (Uint8)(on_us & 0xFF);
     blob[5] = (Uint8)((on_us >> 8) & 0xFF);
@@ -1356,6 +1367,9 @@ static void BuildHapticPulseCommand(Uint8 *blob, Uint8 which_pad, Uint32 on_us, 
     blob[7] = (Uint8)((off_us >> 8) & 0xFF);
     blob[8] = (Uint8)(count & 0xFF);
     blob[9] = (Uint8)((count >> 8) & 0xFF);
+    blob[10] = (Uint8)(gain & 0xFF);
+    blob[11] = (Uint8)((gain >> 8) & 0xFF);
+    blob[12] = HAPTIC_PULSE_NORMAL;
 }
 
 /* Rumble-thread write func for a queued pair of haptic pulse commands over
