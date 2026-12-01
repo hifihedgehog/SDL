@@ -9,7 +9,7 @@ project(SDLFirmwareVersionTests LANGUAGES C CXX)
 # starts. The XInput driver and its lookup in GameInput's device information
 # (#44) run against scripted XInput slots and a scripted GameInput. The
 # 2015 Steam Controller driver's rumble (#64) writes its touchpad pulses to
-# a recorder.
+# a recorder, and its D-pad (#66) reads scripted state reports.
 if(NOT WIN32 OR NOT CMAKE_C_COMPILER_ID STREQUAL "MSVC" OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
     message(FATAL_ERROR "The firmware version tests require native MSVC for 64-bit Windows.")
 endif()
