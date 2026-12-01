@@ -1037,6 +1037,7 @@ typedef struct
     uint32_t update_rate_in_us;
     Uint64 sensor_timestamp;
     Uint64 pairing_time;
+    Uint8 dpad_hat; // hat 0 as last sent, which the D-pad's hysteresis follows
 
     bool left_touch_down;
     float left_touch_x;
@@ -1288,6 +1289,7 @@ static bool HIDAPI_DriverSteam_OpenJoystick(SDL_HIDAPI_Device *device, SDL_Joyst
     }
 
     ctx->report_sensors = false;
+    ctx->dpad_hat = SDL_HAT_CENTERED;
     SDL_zero(ctx->m_assembler);
     SDL_zero(ctx->m_state);
     SDL_zero(ctx->m_last_state);
@@ -1540,6 +1542,84 @@ static void ControllerDisconnected(SDL_HIDAPI_Device *device, SDL_Joystick **joy
     *joystick = NULL;
 }
 
+/* While a trackpad is touched, the driver adds 1000 to both of its stored
+   axes, after the rotation and with the same sign on both mirrored pads
+   (FormatStatePacketUntilGyro, UpdateBLESteamControllerState). No source
+   says why. That placement fits a touch marker rather than a center
+   correction, so the D-pad treats it as one and takes it back off. */
+#define STEAM_LEFTPAD_TOUCH_OFFSET 1000
+/* How far a diagonal's comparison must fail before its added direction turns
+   off: hid-steam's noise allowance for these axes (STEAM_PAD_FUZZ) */
+#define STEAM_DPAD_HYSTERESIS 256
+
+/* Whether value is past edge: strictly, or, for a direction the last hat
+   held, until it falls more than STEAM_DPAD_HYSTERESIS short of the edge */
+static bool PastDPadEdge(int value, int edge, bool held)
+{
+    return held ? (value >= edge - STEAM_DPAD_HYSTERESIS) : (value > edge);
+}
+
+/* Hat 0, the left trackpad's D-pad. The firmware sets one direction bit while
+   the trackpad is clicked, so on its own the pad gives four directions
+   (hifihedgehog/SDL#66). The neighboring direction is added when the thumb
+   sits in that diagonal's band, by the strict comparisons against half the
+   other axis's magnitude that the 2018 Linux v8 patch made
+   (steam_do_input_event, x2 = abs(x / 2) and y2 = abs(y / 2)). x and y are
+   the stored position less the touch offset, so the bands center on the pad,
+   with x to the right and y up. The patch negated y on read, so its signs
+   are not copied. A direction last_hat held, the hat returned for the
+   previous state, stays added until its comparison fails by more than
+   STEAM_DPAD_HYSTERESIS, so neither a thumb resting on an edge nor the
+   firmware flipping between a band's two directions toggles it. The
+   firmware's click and dead zone still decide whether there is a direction,
+   and the position counts only while the left trackpad reports a finger, as
+   the patch required. Without one, a wired or receiver pad's stored position
+   is zero and a Bluetooth pad's is the last touch's. Two firmware bits pass
+   through as sent. */
+static Uint8 GetDPadHat(const SteamControllerStateInternal_t *pState, Uint8 last_hat)
+{
+    const Uint8 vertical = SDL_HAT_UP | SDL_HAT_DOWN;
+    const Uint8 horizontal = SDL_HAT_LEFT | SDL_HAT_RIGHT;
+    const int x = pState->sLeftPadX - STEAM_LEFTPAD_TOUCH_OFFSET;
+    const int y = pState->sLeftPadY - STEAM_LEFTPAD_TOUCH_OFFSET;
+    Uint8 hat = SDL_HAT_CENTERED;
+
+    if (pState->ulButtons & STEAM_DPAD_UP_MASK) {
+        hat |= SDL_HAT_UP;
+    }
+    if (pState->ulButtons & STEAM_DPAD_DOWN_MASK) {
+        hat |= SDL_HAT_DOWN;
+    }
+    if (pState->ulButtons & STEAM_DPAD_LEFT_MASK) {
+        hat |= SDL_HAT_LEFT;
+    }
+    if (pState->ulButtons & STEAM_DPAD_RIGHT_MASK) {
+        hat |= SDL_HAT_RIGHT;
+    }
+
+    if (!(pState->ulButtons & STEAM_LEFTPAD_FINGERDOWN_MASK)) {
+        return hat;
+    }
+    if ((hat & vertical) && !(hat & horizontal)) {
+        const int y2 = SDL_abs(y / 2);
+
+        if (PastDPadEdge(x, y2, (last_hat & SDL_HAT_RIGHT) != 0)) {
+            hat |= SDL_HAT_RIGHT;
+        } else if (PastDPadEdge(-x, y2, (last_hat & SDL_HAT_LEFT) != 0)) {
+            hat |= SDL_HAT_LEFT;
+        }
+    } else if ((hat & horizontal) && !(hat & vertical)) {
+        const int x2 = SDL_abs(x / 2);
+
+        if (PastDPadEdge(y, x2, (last_hat & SDL_HAT_UP) != 0)) {
+            hat |= SDL_HAT_UP;
+        } else if (PastDPadEdge(-y, x2, (last_hat & SDL_HAT_DOWN) != 0)) {
+            hat |= SDL_HAT_DOWN;
+        }
+    }
+    return hat;
+}
+
 static bool HIDAPI_DriverSteam_UpdateDevice(SDL_HIDAPI_Device *device)
 {
     SDL_DriverSteam_Context *ctx = (SDL_DriverSteam_Context *)device->context;
@@ -1588,8 +1668,6 @@ static bool HIDAPI_DriverSteam_UpdateDevice(SDL_HIDAPI_Device *device)
             }
 
             if (ctx->m_state.ulButtons != ctx->m_last_state.ulButtons) {
-                Uint8 hat = 0;
-
                 SDL_SendJoystickButton(timestamp, joystick, SDL_GAMEPAD_BUTTON_SOUTH,
                                           ((ctx->m_state.ulButtons & STEAM_BUTTON_SOUTH_MASK) != 0));
 
@@ -1626,21 +1704,13 @@ static bool HIDAPI_DriverSteam_UpdateDevice(SDL_HIDAPI_Device *device)
 
                 SDL_SendJoystickButton(timestamp, joystick, SDL_GAMEPAD_BUTTON_RIGHT_STICK,
                                           ((ctx->m_state.ulButtons & STEAM_BUTTON_RIGHTPAD_CLICKED_MASK) != 0));
-
-                if (ctx->m_state.ulButtons & STEAM_DPAD_UP_MASK) {
-                    hat |= SDL_HAT_UP;
-                }
-                if (ctx->m_state.ulButtons & STEAM_DPAD_DOWN_MASK) {
-                    hat |= SDL_HAT_DOWN;
-                }
-                if (ctx->m_state.ulButtons & STEAM_DPAD_LEFT_MASK) {
-                    hat |= SDL_HAT_LEFT;
-                }
-                if (ctx->m_state.ulButtons & STEAM_DPAD_RIGHT_MASK) {
-                    hat |= SDL_HAT_RIGHT;
-                }
-                SDL_SendJoystickHat(timestamp, joystick, 0, hat);
             }
+
+            /* The thumb can slide into or out of a diagonal band while the
+               buttons stay the same, so hat 0 goes out with every state.
+               SDL_SendJoystickHat drops a value it already holds. */
+            ctx->dpad_hat = GetDPadHat(&ctx->m_state, ctx->dpad_hat);
+            SDL_SendJoystickHat(timestamp, joystick, 0, ctx->dpad_hat);
 
             SDL_SendJoystickAxis(timestamp, joystick, SDL_GAMEPAD_AXIS_LEFT_TRIGGER, (int)ctx->m_state.sTriggerL * 2 - 32768);
             SDL_SendJoystickAxis(timestamp, joystick, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, (int)ctx->m_state.sTriggerR * 2 - 32768);
