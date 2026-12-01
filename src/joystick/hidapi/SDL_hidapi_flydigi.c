@@ -109,6 +109,7 @@ typedef struct
     Uint64 last_input;
     Uint64 next_reacquire;
     Uint64 next_info_request; // V1: when to ask again for a device ID the init did not get
+    Uint32 info_retry_ms; // V1: the last wait between those requests
     bool late_identity; // V1: a Get Info reply after the init gave the device ID
     bool guessed_from_name; // The init found no device ID and guessed the type from the name
     Uint8 name_type; // That guess
@@ -455,8 +456,14 @@ static bool HIDAPI_DriverFlydigi_InitControllerV1(SDL_HIDAPI_Device *device)
 {
     SDL_DriverFlydigi_Context *ctx = (SDL_DriverFlydigi_Context *)device->context;
 
+    /* The tries take about 3 s when each write returns at once. A write can
+       wait 1 s for the device (hid_write), and 30 such writes would hold
+       device detection, and all input, for half a minute, so the init stops
+       at 3 s. A pad it misses is asked again later (hifihedgehog/SDL#63). */
+    const Uint64 deadline = SDL_GetTicks() + 3000;
+
     // Detecting the Vader 2 can take over 1000 read retries, so be generous here
-    for (int attempt = 0; ctx->deviceID == 0 && attempt < 30; ++attempt) {
+    for (int attempt = 0; ctx->deviceID == 0 && attempt < 30 && SDL_GetTicks() < deadline; ++attempt) {
         const Uint8 request[] = { FLYDIGI_V1_CMD_REPORT_ID, FLYDIGI_V1_GET_INFO_COMMAND, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
         // This write will occasionally return -1, so ignore failure here and try again
         (void)HIDAPI_DriverFlydigi_WritePacket(device, request, sizeof(request));
@@ -1029,15 +1036,17 @@ static bool HIDAPI_DriverFlydigi_HandlePacketV1(SDL_Joystick *joystick, SDL_Driv
 /* The init can miss a V1 pad's device ID, as when the receiver is up but
    its pad is off. The driver then asks again with Get Info, which Space
    Station sends as its heartbeat (HeartBeatCommandFactory). It asks only
-   while state reports arrive, at most once a second as the V2 status request
-   repeats, and through the rumble thread, so a slow write never holds up an
-   update. Once a reply gives the ID, the joystick connects again, so the app
-   sees the pad's type, name, sensors, firmware and serial, which the open
-   reads (hifihedgehog/SDL#63). */
+   while state reports arrive, and through the rumble thread, so a slow write
+   never holds up an update. The first request goes at once, and each wait
+   after it doubles, from 1 s to 30 s: a write can wait 1 s for the device
+   (hid_write), and the rumble thread serves every pad. Once a reply gives
+   the ID, the joystick connects again, so the app sees the pad's type, name,
+   sensors, firmware and serial, which the open reads (hifihedgehog/SDL#63). */
 static void HIDAPI_DriverFlydigi_UpdateIdentityV1(SDL_HIDAPI_Device *device, bool state_report, Uint64 now)
 {
     SDL_DriverFlydigi_Context *ctx = (SDL_DriverFlydigi_Context *)device->context;
-    const int INFO_RETRY_MS = 1000;
+    const Uint32 INFO_RETRY_FIRST_MS = 1000;
+    const Uint32 INFO_RETRY_MAX_MS = 30000;
 
     if (ctx->late_identity) {
         ctx->late_identity = false;
@@ -1050,7 +1059,8 @@ static void HIDAPI_DriverFlydigi_UpdateIdentityV1(SDL_HIDAPI_Device *device, boo
     } else if (ctx->deviceID == 0 && state_report && now >= ctx->next_info_request) {
         const Uint8 request[] = { FLYDIGI_V1_CMD_REPORT_ID, FLYDIGI_V1_GET_INFO_COMMAND, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
         (void)SDL_HIDAPI_SendRumble(device, request, sizeof(request));
-        ctx->next_info_request = now + INFO_RETRY_MS;
+        ctx->info_retry_ms = ctx->info_retry_ms ? SDL_min(ctx->info_retry_ms * 2, INFO_RETRY_MAX_MS) : INFO_RETRY_FIRST_MS;
+        ctx->next_info_request = now + ctx->info_retry_ms;
     }
 }
 
