@@ -46,7 +46,16 @@
       is still owned.
    4. The serial compares in the form libusb gives a string descriptor, with
       '?' for a code unit outside ASCII.
-   5. Every interface the lookup opens is closed. */
+   5. Every interface the lookup opens is closed.
+
+   The filter keeps each path's answer (hifihedgehog/SDL#67):
+   6. A second ask of a path, in any letter case, reads no tree.
+   7. A path that leaves the HID interface list is read again when it comes
+      back, here on a real controller's tree, and the table holds only the
+      listed paths.
+   8. A no read through a usbip-win2 host controller without HIDMaestro's
+      hardware ID is read again, so the ID's late arrival answers yes.
+   9. A walk that an unreadable node or parent cut short keeps nothing. */
 
 /* hid.c sets this for its own wcsncpy calls, after the headers below */
 #define _CRT_SECURE_NO_WARNINGS
@@ -208,6 +217,9 @@ static struct
     int small_replies;          /* How many times the list call asks for a larger buffer first */
     int list_size_calls;
     int unexpected;
+    int tree_reads;             /* Calls on the device tree and interface properties */
+    int failing_id_node;        /* The node whose hardware IDs cannot be read, or -1 */
+    int failing_parent_node;    /* The node whose parent cannot be read, or -1 */
 } fake;
 
 static void Fake_Unexpected(const char *what)
@@ -229,6 +241,8 @@ static void ResetTree(void)
     memcpy(interfaces, initial, sizeof(interfaces));
     nodes[NODE_EMULATED_CONTROLLER].hardware_ids = TOKEN_IDS;
     memset(&fake, 0, sizeof(fake));
+    fake.failing_id_node = -1;
+    fake.failing_parent_node = -1;
     /* The filter remembers each path's answer, and each scenario has its own tree */
     hm_cache_size = 0;
 }
@@ -389,6 +403,7 @@ static CONFIGRET __stdcall Fake_Locate_DevNodeW(PDEVINST devinst, DEVINSTID_W de
     int i;
 
     (void)flags;
+    ++fake.tree_reads;
     for (i = 0; i < NODE_COUNT; ++i) {
         if (_wcsicmp(device_id, nodes[i].instance_id) == 0) {
             *devinst = (DEVINST)(i + 1);
@@ -401,6 +416,10 @@ static CONFIGRET __stdcall Fake_Locate_DevNodeW(PDEVINST devinst, DEVINSTID_W de
 static CONFIGRET __stdcall Fake_Get_Parent(PDEVINST parent, DEVINST devinst, ULONG flags)
 {
     (void)flags;
+    ++fake.tree_reads;
+    if (devinst >= 1 && devinst <= NODE_COUNT && (int)(devinst - 1) == fake.failing_parent_node) {
+        return CR_FAILURE;
+    }
     if (devinst < 1 || devinst > NODE_COUNT || nodes[devinst - 1].parent < 0) {
         return TEST_CR_NO_SUCH_DEVNODE;
     }
@@ -417,7 +436,11 @@ static CONFIGRET __stdcall Fake_Get_DevNode_PropertyW(DEVINST devinst, CONST DEV
         Fake_Unexpected("property of a node that is not in the tree");
         return TEST_CR_NO_SUCH_DEVNODE;
     }
+    ++fake.tree_reads;
     node = &nodes[devinst - 1];
+    if (IsKey(key, &DEVPKEY_Device_HardwareIds) && (int)(devinst - 1) == fake.failing_id_node) {
+        return CR_FAILURE;
+    }
     if (IsKey(key, &DEVPKEY_Device_InstanceId)) {
         return PropertyReply(node->instance_id, (wcslen(node->instance_id) + 1) * sizeof(wchar_t), DEVPROP_TYPE_STRING, type, buffer, size);
     }
@@ -435,6 +458,7 @@ static CONFIGRET __stdcall Fake_Get_Device_Interface_PropertyW(LPCWSTR path, CON
     int i;
 
     (void)flags;
+    ++fake.tree_reads;
     if (!IsKey(key, &DEVPKEY_Device_InstanceId)) {
         return TEST_CR_NO_SUCH_VALUE;
     }
@@ -637,6 +661,87 @@ static void TestInterfaceList(void)
     CheckClosed("a growing interface list");
 }
 
+static int Classify(int iface)
+{
+    return hid_internal_is_hidmaestro_device(interfaces[iface].path, HM_FILTER_MAX_DEPTH);
+}
+
+/* 6 to 9 */
+static void TestKeptAnswers(void)
+{
+    wchar_t lower[260];
+    size_t i;
+    int n;
+    int reads;
+
+    scenario = "a second ask reads no tree";
+    ResetTree();
+    CHECK(Classify(INTERFACE_PERSONA) == 1, "the persona is not classified");
+    CHECK(fake.tree_reads > 0, "the walk read no tree");
+    CHECK(Classify(INTERFACE_REAL) == 0, "the real controller is classified");
+    reads = fake.tree_reads;
+    CHECK(Classify(INTERFACE_PERSONA) == 1 && Classify(INTERFACE_REAL) == 0, "a kept answer changed");
+    for (i = 0; interfaces[INTERFACE_PERSONA].path[i] && i + 1 < sizeof(lower) / sizeof(lower[0]); ++i) {
+        lower[i] = (wchar_t)towlower(interfaces[INTERFACE_PERSONA].path[i]);
+    }
+    lower[i] = L'\0';
+    CHECK(hid_internal_is_hidmaestro_device(lower, HM_FILTER_MAX_DEPTH) == 1, "the persona's path in lower case is not classified");
+    CHECK(fake.tree_reads == reads, "kept answers read the tree %d more times", fake.tree_reads - reads);
+
+    scenario = "a path that leaves the list";
+    ResetTree();
+    CHECK(Classify(INTERFACE_PERSONA) == 1, "the persona is not classified");
+    /* The persona goes, and an enumeration reads the list without it */
+    interfaces[INTERFACE_PERSONA].present = false;
+    hid_free_enumeration(hid_enumerate(0, 0));
+    /* Its path comes back on a real controller's tree */
+    interfaces[INTERFACE_PERSONA].present = true;
+    interfaces[INTERFACE_PERSONA].node = NODE_REAL_HID;
+    CHECK(Classify(INTERFACE_PERSONA) == 0, "the path kept the persona's answer after it left the list");
+    CheckClosed("a path that leaves the list");
+    /* The table holds the listed paths only */
+    ResetTree();
+    for (n = 0; n < INTERFACE_COUNT; ++n) {
+        Classify(n);
+    }
+    CHECK(hm_cache_size == INTERFACE_COUNT, "the table holds %d answers for %d paths", hm_cache_size, INTERFACE_COUNT);
+    interfaces[INTERFACE_REAL].present = false;
+    interfaces[INTERFACE_DUALSENSE].present = false;
+    CHECK(Owns(0x057E, 0x2069, "HM0123456789AB") == 1, "the persona's serial is not owned");
+    CHECK(hm_cache_size == 2, "the table holds %d answers for 2 listed paths", hm_cache_size);
+    CheckClosed("the listed paths");
+
+    scenario = "a host controller without HIDMaestro's ID";
+    ResetTree();
+    nodes[NODE_EMULATED_CONTROLLER].hardware_ids = NO_TOKEN_IDS;
+    CHECK(Classify(INTERFACE_PERSONA) == 0, "the persona is classified with no token");
+    reads = fake.tree_reads;
+    CHECK(Classify(INTERFACE_PERSONA) == 0, "the persona is classified with no token");
+    CHECK(fake.tree_reads > reads, "the no read through the unmarked host controller was kept");
+    /* HIDMaestro's ID arrives, and the list holds */
+    nodes[NODE_EMULATED_CONTROLLER].hardware_ids = TOKEN_IDS;
+    CHECK(Classify(INTERFACE_PERSONA) == 1, "the persona is not classified once its host controller is marked");
+
+    scenario = "walks cut short";
+    ResetTree();
+    fake.failing_id_node = NODE_REAL_USB;
+    CHECK(Classify(INTERFACE_REAL) == 0, "the real controller is classified");
+    reads = fake.tree_reads;
+    CHECK(Classify(INTERFACE_REAL) == 0, "the real controller is classified");
+    CHECK(fake.tree_reads > reads, "a walk past a node whose IDs failed was kept");
+    fake.failing_id_node = -1;
+    CHECK(Classify(INTERFACE_REAL) == 0, "the real controller is classified");
+    reads = fake.tree_reads;
+    CHECK(Classify(INTERFACE_REAL) == 0, "the real controller is classified");
+    CHECK(fake.tree_reads == reads, "a whole walk's no was not kept");
+    ResetTree();
+    fake.failing_parent_node = NODE_REAL_USB_INTERFACE;
+    CHECK(Classify(INTERFACE_REAL) == 0, "the real controller is classified");
+    reads = fake.tree_reads;
+    CHECK(Classify(INTERFACE_REAL) == 0, "the real controller is classified");
+    CHECK(fake.tree_reads > reads, "a walk whose parent failed was kept");
+}
+
 int main(void)
 {
     /* What hid_init() would resolve from hid.dll and cfgmgr32.dll. Every
@@ -658,6 +763,7 @@ int main(void)
     TestOwnership();
     TestSerialSources();
     TestInterfaceList();
+    TestKeptAnswers();
 
     if (failures) {
         printf("FAILED: %d of %d checks\n", failures, checks);
