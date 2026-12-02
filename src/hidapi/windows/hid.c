@@ -990,8 +990,29 @@ static struct hid_device_info *hid_internal_get_device_info(const wchar_t *path,
    for one we can reuse the result on every subsequent enumeration.  The
    cache entry stores the depth at which we walked so a later caller
    requesting deeper inspection re-walks.  With this cache, a steady-state
-   hid_enumerate pass is O(paths) of cached lookups + zero CM calls. */
+   hid_enumerate pass is O(paths) of cached lookups + zero CM calls.
+
+   An answer holds while its path stays listed. Each read of the HID
+   interface list drops the answers of paths it no longer holds
+   (hm_cache_keep_listed), so a path that comes back is read again,
+   whatever tree it comes back on, and the table never fills with paths
+   long gone. Two answers are never kept, so the next caller reads the
+   tree again (hifihedgehog/SDL#67):
+   - One from a walk that a cfgmgr32 failure cut short, since an interface
+     can be listed before its node reads.
+   - A no from a walk that passed a usbip-win2 host controller without
+     HIDMaestro's hardware ID. HIDMaestro adds that ID only when it can
+     take its transport lock, so it can land after a persona's interface
+     is listed (UsbipDriverInstaller.StampOwnerHardwareIdOnChange). */
 #define HM_CACHE_CAP 256
+
+/* Not in the part of cfgmgr32.h that hidapi_cfgmgr32.h mimics */
+#ifndef CR_NO_SUCH_DEVNODE
+#define CR_NO_SUCH_DEVNODE (0x0000000D)
+#endif
+#ifndef CR_NO_SUCH_VALUE
+#define CR_NO_SUCH_VALUE (0x00000025)
+#endif
 typedef struct {
 	wchar_t path[260];
 	int checked_depth;
@@ -1028,7 +1049,8 @@ static int hm_cache_lookup(const wchar_t *path, int max_depth, int *out_is_hm)
 	hm_cache_ensure_init();
 	EnterCriticalSection(&hm_cache_cs);
 	for (i = 0; i < hm_cache_size; ++i) {
-		if (wcscmp(hm_cache[i].path, path) == 0) {
+		/* Windows compares interface paths without regard to case */
+		if (_wcsicmp(hm_cache[i].path, path) == 0) {
 			/* A positive result is definitive at any depth; a negative
 			   result is only valid if we already walked >= max_depth. */
 			if (hm_cache[i].is_hm || hm_cache[i].checked_depth >= max_depth) {
@@ -1050,7 +1072,7 @@ static void hm_cache_store(const wchar_t *path, int checked_depth, int is_hm)
 	if (wcslen(path) >= 260) return;
 	EnterCriticalSection(&hm_cache_cs);
 	for (i = 0; i < hm_cache_size; ++i) {
-		if (wcscmp(hm_cache[i].path, path) == 0) {
+		if (_wcsicmp(hm_cache[i].path, path) == 0) {
 			hm_cache[i].checked_depth = checked_depth;
 			hm_cache[i].is_hm = is_hm;
 			LeaveCriticalSection(&hm_cache_cs);
@@ -1066,6 +1088,31 @@ static void hm_cache_store(const wchar_t *path, int checked_depth, int is_hm)
 	LeaveCriticalSection(&hm_cache_cs);
 }
 
+/* Drops the answers of paths a read of the HID interface list no longer
+   holds: strings one after another, closed by an empty one */
+static void hm_cache_keep_listed(const wchar_t *device_interface_list)
+{
+	int i, kept = 0;
+
+	hm_cache_ensure_init();
+	EnterCriticalSection(&hm_cache_cs);
+	for (i = 0; i < hm_cache_size; ++i) {
+		const wchar_t *listed = device_interface_list;
+
+		while (*listed && _wcsicmp(listed, hm_cache[i].path) != 0) {
+			listed += wcslen(listed) + 1;
+		}
+		if (*listed) {
+			if (kept != i) {
+				hm_cache[kept] = hm_cache[i];
+			}
+			++kept;
+		}
+	}
+	hm_cache_size = kept;
+	LeaveCriticalSection(&hm_cache_cs);
+}
+
 static int hid_internal_is_hidmaestro_device(const wchar_t *device_interface, int max_depth)
 {
 	wchar_t *instance_id = NULL;
@@ -1073,6 +1120,11 @@ static int hid_internal_is_hidmaestro_device(const wchar_t *device_interface, in
 	int is_hm = 0;
 	int depth;
 	int cached_result = 0;
+	/* Every node gave its hardware IDs or had none, and the walk ended at
+	   its depth or at the root */
+	int settled = 1;
+	/* A usbip-win2 host controller without HIDMaestro's ID was read */
+	int unmarked_transport = 0;
 
 	if (!device_interface || max_depth <= 0) {
 		return 0;
@@ -1114,31 +1166,60 @@ static int hid_internal_is_hidmaestro_device(const wchar_t *device_interface, in
 	free(instance_id);
 
 	for (depth = 0; depth < max_depth && !is_hm; ++depth) {
-		wchar_t *hardware_ids = (wchar_t *)hid_internal_get_devnode_property(
-			dev_node, &DEVPKEY_Device_HardwareIds, DEVPROP_TYPE_STRING_LIST);
-		if (hardware_ids) {
-			wchar_t *hid;
-			for (hid = hardware_ids; *hid; hid += wcslen(hid) + 1) {
-				wchar_t *p;
-				for (p = hid; *p; ++p) *p = (wchar_t)towupper(*p);
-				if (wcsstr(hid, L"HIDMAESTRO")) {
-					is_hm = 1;
-					break;
+		/* As hid_internal_get_devnode_property reads it, with a node that
+		   has no hardware IDs told apart from a read that failed */
+		ULONG len = 0;
+		DEVPROPTYPE property_type = 0;
+		CONFIGRET cr = CM_Get_DevNode_PropertyW(dev_node, &DEVPKEY_Device_HardwareIds, &property_type, NULL, &len, 0);
+
+		if (cr == CR_BUFFER_SMALL && property_type == DEVPROP_TYPE_STRING_LIST) {
+			wchar_t *hardware_ids = (wchar_t *)calloc(len, sizeof(BYTE));
+
+			if (hardware_ids &&
+			    CM_Get_DevNode_PropertyW(dev_node, &DEVPKEY_Device_HardwareIds, &property_type, (PBYTE)hardware_ids, &len, 0) == CR_SUCCESS) {
+				int transport = 0;
+				wchar_t *hid;
+				for (hid = hardware_ids; *hid; hid += wcslen(hid) + 1) {
+					wchar_t *p;
+					for (p = hid; *p; ++p) *p = (wchar_t)towupper(*p);
+					if (wcsstr(hid, L"HIDMAESTRO")) {
+						is_hm = 1;
+						break;
+					}
+					/* HIDMaestro's own test for the controller
+					   (UsbipDriverInstaller.StampOne) */
+					if (wcsstr(hid, L"USBIP_WIN2")) {
+						transport = 1;
+					}
 				}
+				if (transport && !is_hm) {
+					unmarked_transport = 1;
+				}
+			} else {
+				settled = 0;
 			}
 			free(hardware_ids);
+		} else if (cr != CR_NO_SUCH_VALUE) {
+			settled = 0;
 		}
 
 		if (is_hm || depth + 1 >= max_depth) {
 			break;
 		}
 
-		if (CM_Get_Parent(&dev_node, dev_node, 0) != CR_SUCCESS) {
+		cr = CM_Get_Parent(&dev_node, dev_node, 0);
+		if (cr != CR_SUCCESS) {
+			/* The root has no parent */
+			if (cr != CR_NO_SUCH_DEVNODE) {
+				settled = 0;
+			}
 			break;
 		}
 	}
 
-	hm_cache_store(device_interface, max_depth, is_hm);
+	if (is_hm || (settled && !unmarked_transport)) {
+		hm_cache_store(device_interface, max_depth, is_hm);
+	}
 	return is_hm;
 }
 
@@ -1220,6 +1301,8 @@ int SDL_HidmaestroOwnsUsbSerial(unsigned short vendor_id, unsigned short product
 		free(device_interface_list);
 		return 0;
 	}
+
+	hm_cache_keep_listed(device_interface_list);
 
 	for (wchar_t* device_interface = device_interface_list; *device_interface && !owned; device_interface += wcslen(device_interface) + 1) {
 		HANDLE device_handle;
@@ -1324,6 +1407,9 @@ struct hid_device_info HID_API_EXPORT * HID_API_CALL hid_enumerate(unsigned shor
 	if (cr != CR_SUCCESS) {
 		goto end_of_function;
 	}
+
+	/* PadForge: the HIDMaestro filter forgets the paths that are gone */
+	hm_cache_keep_listed(device_interface_list);
 
 	/* Iterate over each device interface in the HID class, looking for the right one. */
 	for (wchar_t* device_interface = device_interface_list; *device_interface; device_interface += wcslen(device_interface) + 1) {
