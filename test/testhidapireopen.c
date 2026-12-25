@@ -18,9 +18,9 @@
 
    1. A driver that ends its reads in an update, after disconnecting its
       joystick, is released, and the core stores the system's device change
-      count with the path. The rescan the disconnect asked for runs and leaves
-      the path released. The next device change opens it again, and the
-      driver adds its joystick.
+      count with the path, not the count of its last scan. The rescan the
+      disconnect asked for runs and leaves the path released. The next device
+      change opens it again, and the driver adds its joystick.
    2. A path whose open fails is opened again at the next device change.
    3. A released path that leaves the list is deleted, and a path that comes
       back is a new device.
@@ -404,6 +404,9 @@ static void TestReadsEnded(void)
     CHECK(DriverHolds() && opens == 1 && inits == 1 && added == 1, "the device did not start: %d opens, %d inits, %d added",
           opens, inits, added);
 
+    /* A device change has arrived since the last scan, so the system's count
+       and that scan's differ */
+    ++fake_change_count;
     end_reads = true;
     requests = 0;
     HIDAPI_UpdateDevices();
