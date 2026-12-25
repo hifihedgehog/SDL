@@ -355,6 +355,10 @@ static const char *s_GamepadMappings[] = {
        generated from the pinned SDL_GameControllerDB by
        build-scripts/gen_community_mappings.c. */
 #include "SDL_gamepad_db_community.h"
+    /* PadForge fork: upstream 95ebe74899 dropped this pad's row, which had no
+       A button and the right trigger on button 1. Every row here with the
+       pad's other ten buttons has A on 1 and the right trigger on 7. */
+    "030000008f0e00007530000000000000,SpeedLink Strike FX,type:ps3,face:sony,a:b1,b:b2,back:b8,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,dpup:h0.1,guide:b12,leftshoulder:b4,leftstick:b10,lefttrigger:b6,leftx:a0,lefty:a1,rightshoulder:b5,rightstick:b11,righttrigger:b7,rightx:a2,righty:a3,start:b9,x:b0,y:b3,",
 #endif
 #ifdef SDL_PLATFORM_MACOS
     "05000000c82d00001230000000010000,8BitDo 2.4G Wireless Controller,a:b0,b:b1,back:b10,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,dpup:h0.1,guide:b12,leftshoulder:b6,leftstick:b13,lefttrigger:a5,leftx:a0,lefty:a1,paddle1:b2,paddle2:b5,rightshoulder:b7,rightstick:b14,righttrigger:a4,rightx:a2,righty:a3,start:b11,x:b3,y:b4,",

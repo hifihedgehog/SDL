@@ -33,6 +33,8 @@
    5. SDL does not type the device as a flight stick or a wheel, and it is
       not vJoy's 1234:BEAD. Rows the generator leaves out for these reasons
       are the positive controls.
+   6. The SpeedLink Strike FX, whose row the fork keeps in SDL_gamepad_db.h,
+      has an A button and its right trigger on a button of its own.
    Regeneration from the pinned file is the other test, run by the generator.
 */
 
@@ -424,6 +426,19 @@ static void TestDirectInputGUIDs(const Row *rows, int row_count)
     }
 }
 
+/* 6. The community file's row for 0E8F:3075 has no A button and the right
+   trigger on button 1. The generator leaves it out, because controller_list.h
+   lists the pad, and SDL_gamepad_db.h maps it. */
+static void TestStrikeFX(void)
+{
+    char *mapping = SDL_GetGamepadMappingForGUID(SDL_CreateJoystickGUID(HARDWARE_BUS_USB, 0x0E8F, 0x3075, 0x0110,
+                                                                        "Community Test", "Strike FX", 0, 0));
+
+    CHECK(mapping && SDL_strstr(mapping, ",a:b1,") && SDL_strstr(mapping, ",righttrigger:b7,"), "0E8F:3075 resolves to %s",
+          mapping ? mapping : SDL_GetError());
+    SDL_free(mapping);
+}
+
 /* 2. Nothing SDL maps on Windows is overridden, and a device SDL maps only
    on another platform keeps its row (hifihedgehog/SDL#53). */
 static void TestNoOverlap(const Row *rows, int row_count, const char *gamepad_db_path)
@@ -715,6 +730,7 @@ int main(int argc, char *argv[])
     TestNoOverlap(rows, row_count, argv[1]);
     TestNoHIDAPIDriver(rows, row_count);
     TestNoJoystickLayouts(rows, row_count);
+    TestStrikeFX();
     TestRowsParse(rows, row_count);
 
     SDL_Quit();

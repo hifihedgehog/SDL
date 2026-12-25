@@ -29,8 +29,8 @@
    License: zlib, in build-scripts/gamecontrollerdb/LICENSE.txt
 
    Windows rows: 873. In the USB form with a vendor and product: 866.
-   Left out because SDL_gamepad_db.h maps the device on Windows: 303,
-   because controller_list.h lists it: 138, because a HIDAPI driver
+   Left out because SDL_gamepad_db.h maps the device on Windows: 304,
+   because controller_list.h lists it: 137, because a HIDAPI driver
    supports it: 112, because SDL types it as a flight stick or a wheel: 2,
    because it is vJoy's shared ID: 1. Kept: 310.
 */
