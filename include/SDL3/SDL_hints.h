@@ -1633,7 +1633,11 @@ extern "C" {
  * The variable can be set to the following values:
  *
  * - "0": GameInput is not used.
- * - "1": GameInput is used. (default)
+ * - "1": GameInput is used.
+ *
+ * The default is "1" on GDK platforms, and "0" otherwise. Upstream SDL turns
+ * GameInput on for the desktop as well. This PadForge fork keeps it off there,
+ * see docs/README-gameinput-paddles.md.
  *
  * This hint should be set before SDL is initialized.
  *
