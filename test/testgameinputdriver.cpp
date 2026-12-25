@@ -32,11 +32,11 @@
       finishes inside UnregisterCallback.
    2. Callbacks delivered while another thread holds the joystick lock finish
       without it.
-   3. Devices connected before the start, connected and removed while the
-      driver runs, removed and connected again before a query, connected and
-      removed before a query, and gone without a callback: each query lists
-      the connected devices, and a device that comes and goes between two
-      queries is never added.
+   3. Devices connected before the start, reported again while listed,
+      connected and removed while the driver runs, removed and connected again
+      before a query, connected and removed before a query, and gone without a
+      callback: each query lists the connected devices once, and a device that
+      comes and goes between two queries is never added.
    4. A registration failure at the start: no hang, and GameInput released.
    5. Devices reported during a quit, or reported and never queried, are
       dropped with their references.
@@ -767,6 +767,12 @@ static void TestHotplug(void)
     Deliver();
     Query();
     Expect("+A +B ", "AB");
+
+    gi_scenario = "a listed device reported connected again";
+    Connect(a);
+    Deliver();
+    Query();
+    Expect("", "AB");
 
     gi_scenario = "a device connected and one removed while the driver runs";
     c = AddDevice(false);
