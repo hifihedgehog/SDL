@@ -849,8 +849,9 @@ extern SDL_DECLSPEC SDL_Gamepad * SDLCALL SDL_GetGamepadFromPlayerIndex(int play
  *   simple trigger rumble
  * - `SDL_PROP_GAMEPAD_SYSTEM_GUIDE_BUTTON_BOOLEAN`: true if the system can
  *   use the guide button on this gamepad, for example to open the Xbox Game
- *   Bar on Windows or launch Apple Games on macOS. While the system uses it,
- *   SDL doesn't report guide button presses. (since SDL 3.6.0)
+ *   Bar on Windows or launch Apple Games on macOS. On macOS, SDL doesn't
+ *   report guide button presses while the system uses them. On Windows it
+ *   always reports them. (since SDL 3.6.0)
  *
  * \param gamepad a gamepad identifier previously returned by
  *                SDL_OpenGamepad().

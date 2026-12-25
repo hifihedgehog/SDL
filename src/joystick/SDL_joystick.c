@@ -3915,7 +3915,11 @@ void SDL_SendJoystickHat(Uint64 timestamp, SDL_Joystick *joystick, Uint8 hat, Ui
 static bool SDL_SystemGuideButtonAvailable(void)
 {
 #if defined(SDL_PLATFORM_WIN32) || defined(SDL_PLATFORM_WINGDK)
-    return WIN_SystemGuideButtonAvailable();
+    /* Report the press even when it also opens the Xbox Game Bar. Upstream
+       drops it unless WIN_SystemGuideButtonAvailable says that the user
+       turned off the Game Bar's use of the button, which is on by default.
+       PadForge maps the guide button like any other. */
+    return true;
 #elif defined(SDL_PLATFORM_MACOS)
     return MAC_SystemGuideButtonAvailable();
 #else

@@ -188,6 +188,9 @@ typedef struct
     Uint16 last_tick;
     Uint16 valid_crc_packets; // wrapping counter
     SDL_PSTrigger triggers[2]; // L2 and R2, each analog or digital (hifihedgehog/SDL#62)
+    Uint8 override_effect_mask;
+    int override_rumble_refresh_interval;
+    Uint64 last_rumble;
     PS4StatePacket_t last_state;
 } SDL_DriverPS4_Context;
 

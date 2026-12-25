@@ -342,26 +342,6 @@ bool WIN_GetDeviceInterfaceInstanceId(const WCHAR *path, WCHAR *instance, size_t
     return true;
 }
 
-void WIN_QuitDeviceNotification(void)
-{
-    if (--s_DeviceNotificationsRequested > 0) {
-        return;
-    }
-    // Make sure we have balanced calls to init/quit
-    SDL_assert(s_DeviceNotificationsRequested == 0);
-
-    // Stop the device hotplug thread
-    SDL_SetAtomicInt(&s_HotplugRunning, false);
-    SetEvent(s_HotplugEvent);
-    SDL_WaitThread(s_HotplugThread, NULL);
-    s_HotplugThread = NULL;
-
-    if (s_DeviceNotificationFuncHandle) {
-        SDL_CM_Unregister_Notification(s_DeviceNotificationFuncHandle);
-        s_DeviceNotificationFuncHandle = NULL;
-    }
-}
-
 WCHAR *WIN_GetHIDDeviceInterfaces(ULONG *length)
 {
     WCHAR *list = NULL;

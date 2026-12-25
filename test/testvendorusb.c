@@ -1079,8 +1079,8 @@ static void TestInTimeout(void)
  * RequiresLibUSB and SDL_HIDAPI_ShouldIgnoreDevice, and
  * should_enumerate_interface in src/hidapi/libusb/hid.c), restated so the new
  * rules can be compared with them case by case. Upstream f881e74d67 later put
- * the GameCube adapter's entry under #ifndef SDL_PLATFORM_MACOS, and the
- * restatement follows. */
+ * the GameCube adapter's entry under #ifndef SDL_PLATFORM_MACOS, b7cc2a1666
+ * the four Switch 2 entries, and the restatement follows. */
 static bool OldRequired(SDL_VendorUSBPlatform platform, uint16_t vendor, uint16_t product, bool xbox)
 {
     static const uint16_t list[][2] = {
@@ -1094,7 +1094,7 @@ static bool OldRequired(SDL_VendorUSBPlatform platform, uint16_t vendor, uint16_
     size_t i;
     for (i = 0; i < sizeof(list) / sizeof(list[0]); ++i) {
         if (list[i][0] == vendor && list[i][1] == product) {
-            if (platform == SDL_VENDORUSB_PLATFORM_MACOS && i == 0) {
+            if (platform == SDL_VENDORUSB_PLATFORM_MACOS && vendor == USB_VENDOR_NINTENDO) {
                 return false;
             }
             return true;
@@ -1147,6 +1147,8 @@ static const Device devices[] = {
     { "Switch 2 Pro HID", USB_VENDOR_NINTENDO, USB_PRODUCT_NINTENDO_SWITCH2_PRO, 0, 3, 0, 0, false },
     { "Switch 2 Pro vendor", USB_VENDOR_NINTENDO, USB_PRODUCT_NINTENDO_SWITCH2_PRO, 1, 0xFF, 0, 0, false },
     { "Switch 2 GameCube HID", USB_VENDOR_NINTENDO, USB_PRODUCT_NINTENDO_SWITCH2_GAMECUBE_CONTROLLER, 0, 3, 0, 0, false },
+    { "Joy-Con 2 (L) HID", USB_VENDOR_NINTENDO, USB_PRODUCT_NINTENDO_SWITCH2_JOYCON_LEFT, 0, 3, 0, 0, false },
+    { "Joy-Con 2 (R) HID", USB_VENDOR_NINTENDO, USB_PRODUCT_NINTENDO_SWITCH2_JOYCON_RIGHT, 0, 3, 0, 0, false },
     { "Xbox 360 wired pad", USB_VENDOR_MICROSOFT, 0x028E, 0, 0xFF, 0x5D, 0x01, true },
     { "Xbox 360 wireless receiver", USB_VENDOR_MICROSOFT, 0x0719, 0, 0xFF, 0x5D, 0x81, true },
     { "Xbox One pad", USB_VENDOR_MICROSOFT, 0x02EA, 0, 0xFF, 0x47, 0xD0, true },

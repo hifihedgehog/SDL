@@ -245,7 +245,8 @@ extern bool WIN_HasBrokenEZFRD64DLL(void);
 extern bool WIN_PatchEZFRD64DLL(void);
 extern void WIN_UnpatchEZFRD64DLL(void);
 
-// Register for device interface arrival and removal notifications for all interface classes.
+// Register for device interface arrival and removal notifications for an interface class,
+// or for all interface classes if interface_class is NULL.
 // The callback is called on a system thread. Returns NULL if notifications aren't available.
 typedef struct WIN_DeviceInterfaceNotification WIN_DeviceInterfaceNotification;
 typedef void (*WIN_DeviceInterfaceCallback)(void *userdata);
@@ -257,6 +258,9 @@ extern void WIN_UnregisterDeviceInterfaceNotification(WIN_DeviceInterfaceNotific
    False when cfgmgr32 or the property is unavailable, or the ID does not fit
    in capacity characters (hifihedgehog/SDL#44). */
 extern bool WIN_GetDeviceInterfaceInstanceId(const WCHAR *path, WCHAR *instance, size_t capacity);
+
+// Return true if the guide button isn't being used by the Xbox Game Bar
+extern bool WIN_SystemGuideButtonAvailable(void);
 
 // Ends C function definitions when using C++
 #ifdef __cplusplus

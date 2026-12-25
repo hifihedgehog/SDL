@@ -1582,7 +1582,7 @@ static GamepadMapping_t *SDL_CreateMappingForHIDAPIGamepad(SDL_GUID guid)
         Uint8 sub_product  = guid.data[15] & 0x1F;
         SDL_GamepadType gamepad_type = SDL_GetGamepadTypeFromGUID(guid, NULL);
 
-        SDL_CreateMappingStringForSInputGamepad(vendor, product, sub_product, version, face_style, mapping_string, sizeof(mapping_string));
+        SDL_CreateMappingStringForSInputGamepad(vendor, product, sub_product, version, face_style, gamepad_type, mapping_string, sizeof(mapping_string));
     } else if (vendor == USB_VENDOR_INTEL && product == USB_PRODUCT_INTEL_WIRELESS_SERIES) {
         // Z and C are the shoulders and L and R the triggers. Mouse is Back and Shift is Guide.
         SDL_strlcat(mapping_string, SDL_INTEL_WIRELESS_MAPPING, sizeof(mapping_string));
@@ -2194,10 +2194,7 @@ static bool SDL_PrivateParseGamepadElement(SDL_Gamepad *gamepad, const char *szG
     if (*szJoystickButton == '+' || *szJoystickButton == '-') {
         half_axis_input = *szJoystickButton++;
     }
-    if (*szJoystickButton == '\0') {
-        return false;
-    }
-    if (szJoystickButton[SDL_strlen(szJoystickButton) - 1] == '~') {
+    if (*szJoystickButton && szJoystickButton[SDL_strlen(szJoystickButton) - 1] == '~') {
         invert_input = true;
     }
 

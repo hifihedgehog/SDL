@@ -53,7 +53,16 @@
       0.0.0.0, "0.0.12.3" with version 0, a part above 255, and none once a
       pad GameInput does not list takes the slot.
    9. The only listed device in the slot's container, two in it, the slot's
-      path over its container, and the empty and system containers. */
+      path over its container, and the empty and system containers.
+
+   The Xbox Game Bar opens on the guide button unless the user turned that
+   off, and upstream SDL drops the press while it does. PadForge maps the
+   button, so the fork reports it always.
+   10. A guide press and release reach the joystick whatever the Game Bar's
+       setting: at its default, on, off, and with no Game Bar. The setting is
+       scripted in a registry hive of the test's own, which stands in for
+       HKEY_CURRENT_USER in this process only. WIN_SystemGuideButtonAvailable
+       reads it, which shows where upstream would drop the press. */
 
 #define SDL_MAIN_HANDLED
 #include "testxinputfirmware.h"
@@ -62,22 +71,16 @@
 #include "core/windows/SDL_windows.h"
 #include "core/windows/SDL_xinput.h"
 
-/* The names through which the driver would load XInput, start device
-   notifications, change SDL's joystick list, or ask the other drivers */
+/* The names through which the driver would load XInput, change SDL's
+   joystick list, or ask the other drivers */
 extern bool Fake_LoadXInputDLL(void);
 extern void Fake_UnloadXInputDLL(void);
-extern void Fake_InitDeviceNotification(void);
-extern void Fake_QuitDeviceNotification(void);
-extern Uint64 Fake_GetLastDeviceNotification(void);
 extern void Fake_JoystickAdded(SDL_JoystickID instance_id);
 extern void Fake_JoystickRemoved(SDL_JoystickID instance_id);
 extern bool Fake_HandledByAnotherDriver(struct SDL_JoystickDriver *driver, Uint16 vendor_id, Uint16 product_id, Uint16 version, const char *name);
 
 #define WIN_LoadXInputDLL Fake_LoadXInputDLL
 #define WIN_UnloadXInputDLL Fake_UnloadXInputDLL
-#define WIN_InitDeviceNotification Fake_InitDeviceNotification
-#define WIN_QuitDeviceNotification Fake_QuitDeviceNotification
-#define WIN_GetLastDeviceNotification Fake_GetLastDeviceNotification
 #define SDL_PrivateJoystickAdded Fake_JoystickAdded
 #define SDL_PrivateJoystickRemoved Fake_JoystickRemoved
 #define SDL_JoystickHandledByAnotherDriver Fake_HandledByAnotherDriver
@@ -112,13 +115,13 @@ typedef struct FakeSlot
     DWORD interface_count;
     int busy; /* Identity calls that answer ERROR_BUSY first */
     DWORD packet;
+    WORD buttons;
 } FakeSlot;
 
 static FakeSlot slots[XUSER_MAX_COUNT];
 static Uint64 next_generation = 1;
 static bool identity_exported;
 static int identity_queries;
-static Uint64 notification = 1;
 static int joysticks_added;
 static int joysticks_removed;
 
@@ -139,6 +142,7 @@ static DWORD WINAPI Fake_XInputGetState(DWORD user, XINPUT_STATE *state)
     }
     SDL_zerop(state);
     state->dwPacketNumber = ++slots[user].packet;
+    state->Gamepad.wButtons = slots[user].buttons;
     return ERROR_SUCCESS;
 }
 
@@ -231,19 +235,6 @@ void Fake_UnloadXInputDLL(void)
     SDL_XInputGetCapabilities = NULL;
     SDL_XInputGetCapabilitiesEx = NULL;
     SDL_XInputGetDeviceIdentity = NULL;
-}
-
-void Fake_InitDeviceNotification(void)
-{
-}
-
-void Fake_QuitDeviceNotification(void)
-{
-}
-
-Uint64 Fake_GetLastDeviceNotification(void)
-{
-    return notification;
 }
 
 void Fake_JoystickAdded(SDL_JoystickID instance_id)
@@ -360,6 +351,7 @@ static SDL_Joystick *Open(int device_index)
     joystick->instance_id = device->instance_id;
     joystick->attached = true;
     joystick->ref_count = 1;
+    joystick->system_guide_button = device->system_guide_button;
     SDL_SetObjectValid(joystick, SDL_OBJECT_TYPE_JOYSTICK, true);
 
     SDL_LockJoysticks();
@@ -955,6 +947,127 @@ static void TestContainer(void)
     ContainerCase("the empty container", true, 0, 0, 8, false, 0, "");
 }
 
+#define GAMEBAR_KEY L"Software\\Microsoft\\GameBar"
+
+/* The Game Bar's setting in the test's hive. key says whether Windows has the
+   Game Bar's key at all, value whether it holds the setting. */
+static bool ScriptGameBar(HKEY hive, bool key, bool value, DWORD setting)
+{
+    HKEY gamebar;
+    LSTATUS status;
+
+    (void)RegDeleteTreeW(hive, GAMEBAR_KEY);
+    if (!key) {
+        return true;
+    }
+    status = RegCreateKeyExW(hive, GAMEBAR_KEY, 0, NULL, 0, KEY_ALL_ACCESS, NULL, &gamebar, NULL);
+    if (status != ERROR_SUCCESS) {
+        return false;
+    }
+    if (value) {
+        status = RegSetValueExW(gamebar, L"UseNexusForGameBarEnabled", 0, REG_DWORD, (const BYTE *)&setting, sizeof(setting));
+    }
+    RegCloseKey(gamebar);
+    return status == ERROR_SUCCESS;
+}
+
+/* Deletes the hive's file and the logs Windows keeps beside it */
+static void DeleteHive(const WCHAR *folder, const WCHAR *hive_path)
+{
+    WCHAR pattern[MAX_PATH + 8];
+    WCHAR path[2 * MAX_PATH];
+    WIN32_FIND_DATAW found;
+    HANDLE find;
+
+    (void)SDL_wcslcpy(pattern, hive_path, SDL_arraysize(pattern));
+    (void)SDL_wcslcat(pattern, L"*", SDL_arraysize(pattern));
+    find = FindFirstFileW(pattern, &found);
+    if (find != INVALID_HANDLE_VALUE) {
+        do {
+            (void)SDL_wcslcpy(path, folder, SDL_arraysize(path));
+            (void)SDL_wcslcat(path, found.cFileName, SDL_arraysize(path));
+            (void)SetFileAttributesW(path, FILE_ATTRIBUTE_NORMAL);
+            (void)DeleteFileW(path);
+        } while (FindNextFileW(find, &found));
+        FindClose(find);
+    }
+}
+
+static void TestGuide(void)
+{
+    static const struct
+    {
+        const char *name;
+        bool key;
+        bool value;
+        DWORD setting;
+        bool available; /* What WIN_SystemGuideButtonAvailable says */
+    } cases[] = {
+        { "guide with the Game Bar at its default", true, false, 0, false },
+        { "guide with the Game Bar on", true, true, 1, false },
+        { "guide with the Game Bar off", true, true, 0, true },
+        { "guide with no Game Bar", false, false, 0, true },
+    };
+    WCHAR folder[MAX_PATH + 1];
+    WCHAR hive_path[MAX_PATH + 1];
+    SDL_Joystick *joystick;
+    HKEY hive = NULL;
+    LSTATUS status;
+    size_t i;
+
+    xf_scenario = "the test's registry hive";
+    if (GetTempPathW(SDL_arraysize(folder), folder) == 0 || GetTempFileNameW(folder, L"sdl", 0, hive_path) == 0) {
+        CHECK(false, "no temporary file name, error %lu", GetLastError());
+        return;
+    }
+    /* RegLoadAppKeyW makes a new hive where there is no file */
+    (void)DeleteFileW(hive_path);
+    status = RegLoadAppKeyW(hive_path, &hive, KEY_ALL_ACCESS, REG_PROCESS_APPKEY, 0);
+    CHECK(status == ERROR_SUCCESS, "the hive did not load, error %ld", status);
+    if (status == ERROR_SUCCESS) {
+        status = RegOverridePredefKey(HKEY_CURRENT_USER, hive);
+        CHECK(status == ERROR_SUCCESS, "the hive did not take the place of HKEY_CURRENT_USER, error %ld", status);
+    }
+    if (status != ERROR_SUCCESS) {
+        if (hive) {
+            RegCloseKey(hive);
+        }
+        DeleteHive(folder, hive_path);
+        return;
+    }
+
+    for (i = 0; i < SDL_arraysize(cases); ++i) {
+        Begin(cases[i].name, true, false);
+        CHECK(ScriptGameBar(hive, cases[i].key, cases[i].value, cases[i].setting), "the setting was not written");
+        CHECK(WIN_SystemGuideButtonAvailable() == cases[i].available, "the setting reads as the opposite");
+        ScriptSlot(0, XUSB_A, 0x0B12);
+        CHECK(Start(), "the driver did not start");
+        joystick = Open(0);
+        if (joystick) {
+            CHECK(joystick->system_guide_button == SDL_XINPUT_GUIDE_BUTTON, "the guide button is %d", joystick->system_guide_button);
+            Update(joystick);
+            CHECK(!joystick->buttons[SDL_XINPUT_GUIDE_BUTTON], "guide is down before the press");
+            slots[0].buttons = XINPUT_GAMEPAD_GUIDE;
+            Update(joystick);
+            CHECK(joystick->buttons[SDL_XINPUT_GUIDE_BUTTON], "the press was dropped");
+            slots[0].buttons = 0;
+            Update(joystick);
+            CHECK(!joystick->buttons[SDL_XINPUT_GUIDE_BUTTON], "the release was dropped");
+        } else {
+            CHECK(false, "the open failed: %s", SDL_GetError());
+        }
+        Close(joystick);
+        Stop();
+        Finish(0);
+    }
+
+    xf_scenario = "the test's registry hive";
+    status = RegOverridePredefKey(HKEY_CURRENT_USER, NULL);
+    CHECK(status == ERROR_SUCCESS, "HKEY_CURRENT_USER did not come back, error %ld", status);
+    RegCloseKey(hive);
+    DeleteHive(folder, hive_path);
+}
+
 int main(int argc, char *argv[])
 {
     (void)argc;
@@ -979,6 +1092,7 @@ int main(int argc, char *argv[])
     TestThreads();
     TestFirmwareString();
     TestContainer();
+    TestGuide();
 
     SDL_Quit();
     if (xf_failures) {

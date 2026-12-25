@@ -194,7 +194,9 @@ static const SDL_VendorUSBRule SDL_vendorusb_rules[] = {
 /* Devices that need libusb on every platform, or on every platform but
  * macOS with SDL_VENDORUSB_NOT_MACOS. The Switch 2 devices carry their input
  * on a HID interface, so on Windows the platform backend reads them and their
- * drivers open WinUSB separately for bulk I/O. */
+ * drivers open WinUSB separately for bulk I/O. On macOS the platform backend
+ * reads them too, and opens a libusb handle for the bulk interface
+ * (libsdl-org/SDL b7cc2a1666). */
 static const struct
 {
     uint16_t vendor;
@@ -202,10 +204,10 @@ static const struct
     uint8_t flags;
 } SDL_vendorusb_libusb_required[] = {
     { USB_VENDOR_NINTENDO, USB_PRODUCT_NINTENDO_GAMECUBE_ADAPTER, SDL_VENDORUSB_NOT_MACOS },
-    { USB_VENDOR_NINTENDO, USB_PRODUCT_NINTENDO_SWITCH2_GAMECUBE_CONTROLLER },
-    { USB_VENDOR_NINTENDO, USB_PRODUCT_NINTENDO_SWITCH2_JOYCON_LEFT },
-    { USB_VENDOR_NINTENDO, USB_PRODUCT_NINTENDO_SWITCH2_JOYCON_RIGHT },
-    { USB_VENDOR_NINTENDO, USB_PRODUCT_NINTENDO_SWITCH2_PRO },
+    { USB_VENDOR_NINTENDO, USB_PRODUCT_NINTENDO_SWITCH2_GAMECUBE_CONTROLLER, SDL_VENDORUSB_NOT_MACOS },
+    { USB_VENDOR_NINTENDO, USB_PRODUCT_NINTENDO_SWITCH2_JOYCON_LEFT, SDL_VENDORUSB_NOT_MACOS },
+    { USB_VENDOR_NINTENDO, USB_PRODUCT_NINTENDO_SWITCH2_JOYCON_RIGHT, SDL_VENDORUSB_NOT_MACOS },
+    { USB_VENDOR_NINTENDO, USB_PRODUCT_NINTENDO_SWITCH2_PRO, SDL_VENDORUSB_NOT_MACOS },
     { USB_VENDOR_MICROSOFT, USB_PRODUCT_XBOX360_BIGBUTTON_RECEIVER },
     { USB_VENDOR_INTEL, USB_PRODUCT_INTEL_WIRELESS_SERIES },
     { USB_VENDOR_NAMCO, USB_PRODUCT_NAMCO_GUNCON2 },

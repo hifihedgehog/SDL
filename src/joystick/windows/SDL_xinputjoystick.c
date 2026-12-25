@@ -41,6 +41,9 @@ struct SDL_JoystickDeviceData
     BYTE SubType;
 };
 
+// Index of XINPUT_GAMEPAD_GUIDE in s_XInputButtons
+#define SDL_XINPUT_GUIDE_BUTTON 10
+
 // local variables
 static bool s_bXInputEnabled = false;
 
@@ -613,7 +616,6 @@ static void XINPUT_JoystickQuit(void)
         SDL_XINPUT_FirmwareQuit();
         s_bXInputEnabled = false;
         WIN_UnloadXInputDLL();
-        WIN_QuitDeviceNotification();
     }
 }
 

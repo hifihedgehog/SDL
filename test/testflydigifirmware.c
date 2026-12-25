@@ -34,11 +34,10 @@
    the driver reads them (HIDAPI_DriverFlydigi_HandleStatePacketV1) and as
    Flydigi's Space Station copies them (DataUtils.FormateDSModeData). Each
    axis gets its own value, so a swapped axis or a wrong sign shows.
-   3. A Vader 3, device ID 28, has a gyro and an accelerometer at 500 Hz on
-      a cable and 1000 Hz on the receiver, posts motion at the Vader 3 Pro's
-      gyro scales and 4096 per g, and its sensor clock advances by its rate.
-      With firmware below 0x6400 the driver does not read the connection
-      byte, so the receiver runs at the cable's rate.
+   3. A Vader 3, device ID 28, has a gyro and an accelerometer on a cable and
+      on the receiver, and posts motion at the Vader 3 Pro's gyro scales and
+      4096 per g. It opens as wireless on the receiver, except with firmware
+      0x6049 or below, where the driver does not read the connection byte.
    4. A pad that never answers Get Info and calls itself "Flydigi VADER3",
       as an Apex 4's receiver does, is named a Vader 3 and has no sensors.
    5. The Vader 3 Pro, IDs 80, 81 and 88, posts motion at 4096 per g. The
@@ -63,14 +62,28 @@
       the app turned on before stay off until it turns them on again.
    10. Before the ID comes, a state report with 0xEC in byte 15 changes
        nothing.
-   11. Each V2 pad reports the sensor rate its sensor clock steps at: the
-       Apex 5 970 Hz wired and 295 Hz wireless, the Apex 6 970 Hz wired, and
-       the Vader 5 Pro 500 Hz.
+   11. No pad reports a sensor rate, since it varies with the pad, the
+       connection and the rumble (SDL b6df554c23). The state reports of an
+       update get sensor times spread evenly from the last update to now,
+       whatever other replies come between them, and the clock moves on even
+       when two updates share a time.
    12. A pad that streams and never answers is asked at once, then after
        waits that double from 1 s to 30 s, since a write can wait 1 s
        (hid_write) and the rumble thread serves every pad.
    13. Init writes that each wait 1 s end the init at 3 s, not after 30
-       tries, and the pad is identified once it answers. */
+       tries, and the pad is identified once it answers.
+
+   Rumble goes out at most once every 50 ms, since a pad's input stalls while
+   it takes a change (SDL 5bd067cf1f).
+   14. The first change goes out at once. Changes within 50 ms of it wait: the
+       strongest value of each motor goes out next, and the current values
+       50 ms later.
+   15. A joystick that closes while a change waits sends the current values
+       then, and gives them up to 30 ms, since SDL quits its rumble thread
+       right after it closes the joysticks. A stop is never lost that way.
+   16. The Direwolf 3 and 4, IDs 95 and 132, have one pair of back paddles
+       and their own gyro scales. The Direwolf 3 numbers its firmware 0x5315
+       and does report the connection. */
 
 #define SDL_MAIN_HANDLED
 #include "testfirmwarefake.h"
@@ -79,6 +92,12 @@
 static void Motion_SendJoystickSensor(Uint64 timestamp, SDL_Joystick *stick, SDL_SensorType type, Uint64 sensor_timestamp, const float *data, int num_values);
 #undef SDL_SendJoystickSensor
 #define SDL_SendJoystickSensor Motion_SendJoystickSensor
+
+/* The driver measures its sensor clock with SDL_GetTicksNS, so that reads the
+   fake clock too */
+static Uint64 Motion_GetTicksNS(void);
+#undef SDL_GetTicksNS
+#define SDL_GetTicksNS Motion_GetTicksNS
 
 #include "../src/joystick/hidapi/SDL_hidapi_flydigi.c"
 
@@ -104,13 +123,27 @@ static Uint32 v1_stall_ms;      /* how long each direct write waits, as hid_writ
 static Uint8 v2_id = 0x80;      /* byte 5, the device ID */
 static Uint8 v2_connection;     /* byte 6: 0 wired, 1 wireless */
 
-/* The last gyro and accelerometer post */
+/* The gyro and accelerometer posts: how many, their sensor times, and the
+   last one's values */
 static struct
 {
     int posts;
-    Uint64 sensor_timestamp;
+    Uint64 times[FAKE_MAX_REPORTS];
     float values[3];
 } motion[2];
+
+/* The rumble the driver queued, each motor's value, and when */
+static struct
+{
+    Uint64 time;
+    Uint8 values[4];
+} rumbles[16];
+static int num_rumbles;
+
+static Uint64 Motion_GetTicksNS(void)
+{
+    return SDL_MS_TO_NS(fake_now);
+}
 
 static void Motion_SendJoystickSensor(Uint64 timestamp, SDL_Joystick *stick, SDL_SensorType type, Uint64 sensor_timestamp, const float *data, int num_values)
 {
@@ -119,8 +152,10 @@ static void Motion_SendJoystickSensor(Uint64 timestamp, SDL_Joystick *stick, SDL
 
     (void)timestamp;
     (void)stick;
+    if (motion[i].posts < (int)SDL_arraysize(motion[i].times)) {
+        motion[i].times[motion[i].posts] = sensor_timestamp;
+    }
     ++motion[i].posts;
-    motion[i].sensor_timestamp = sensor_timestamp;
     for (k = 0; k < 3 && k < num_values; ++k) {
         motion[i].values[k] = data[k];
     }
@@ -194,6 +229,16 @@ static void QueueV1State(Uint8 byte3, Uint8 byte15)
     Fake_Queue(report, sizeof(report));
 }
 
+static void RecordRumble(const Uint8 *values, bool async)
+{
+    CHECK(async, "a rumble write on the update thread");
+    if (num_rumbles < (int)SDL_arraysize(rumbles)) {
+        rumbles[num_rumbles].time = fake_now;
+        SDL_memcpy(rumbles[num_rumbles].values, values, sizeof(rumbles[num_rumbles].values));
+    }
+    ++num_rumbles;
+}
+
 void Firmware_Respond(const Uint8 *data, int size, bool async)
 {
     if (fake_device.vendor_id == USB_VENDOR_FLYDIGI_V1) {
@@ -215,6 +260,8 @@ void Firmware_Respond(const Uint8 *data, int size, bool async)
             if (!v1_silent) {
                 QueueV1Info();
             }
+        } else if (size == 6 && data[0] == FLYDIGI_V1_CMD_REPORT_ID && data[1] == FLYDIGI_V1_HAPTIC_COMMAND) {
+            RecordRumble(&data[2], async);
         } else {
             ++v1_other_writes;
         }
@@ -223,7 +270,11 @@ void Firmware_Respond(const Uint8 *data, int size, bool async)
     /* The Vader sends commands as unnumbered reports, with byte 0 zeroed
        (HIDAPI_DriverFlydigi_WritePacket) */
     if (size >= 4 && data[1] == FLYDIGI_V2_MAGIC1 && data[2] == FLYDIGI_V2_MAGIC2) {
-        QueueV2Reply(data[3]);
+        if (size == 10 && data[3] == FLYDIGI_V2_HAPTIC_COMMAND) {
+            RecordRumble(&data[5], async);
+        } else {
+            QueueV2Reply(data[3]);
+        }
     }
 }
 
@@ -236,6 +287,8 @@ static bool StartPadNamed(Uint16 vendor, Uint16 product, Uint16 version, const c
     v1_info_writes = 0;
     v1_async_info_writes = 0;
     SDL_zeroa(v1_async_info_times);
+    SDL_zeroa(rumbles);
+    num_rumbles = 0;
     fake_now = 1000;
     SDL_zero(fake_device);
     fake_device.dev = Fake_Handle();
@@ -395,20 +448,56 @@ static void ExpectMotion(const char *what, float accel_lsb_per_g, float pitch_dp
           -MOTION_AX * g / accel_lsb_per_g, MOTION_AZ * g / accel_lsb_per_g, MOTION_AY * g / accel_lsb_per_g);
 }
 
-/* The open's two sensors at rate, gyro then accelerometer */
-static void ExpectSensors(const char *what, float rate)
+/* A V2 state report, the report ID first. At 32 bytes it has no checksum. */
+static void QueueV2State(void)
+{
+    Uint8 report[32];
+
+    SDL_zeroa(report);
+    report[0] = V2_REPLY_REPORT_ID;
+    report[1] = FLYDIGI_V2_MAGIC1;
+    report[2] = FLYDIGI_V2_MAGIC2;
+    report[3] = FLYDIGI_V2_INPUT_REPORT;
+    Fake_Queue(report, sizeof(report));
+}
+
+/* An update with count state reports, elapsed_ms after the last update: their
+   sensor times are spread evenly over that time and end at now */
+static void ExpectSpread(const char *what, int count, Uint32 elapsed_ms, void (*queue_state)(void))
+{
+    const Uint64 last = SDL_MS_TO_NS(fake_now);
+    const Uint64 step = SDL_MS_TO_NS(elapsed_ms) / (Uint64)count;
+    int i;
+
+    SDL_zeroa(motion);
+    fake_now += elapsed_ms;
+    for (i = 0; i < count; ++i) {
+        queue_state();
+    }
+    Fake_UpdateDevice();
+    CHECK(motion[0].posts == count && motion[1].posts == count, "%s: %d gyro and %d accelerometer posts", what, motion[0].posts,
+          motion[1].posts);
+    for (i = 0; i < count; ++i) {
+        CHECK(motion[0].times[i] == last + step * (Uint64)(i + 1) && motion[1].times[i] == motion[0].times[i],
+              "%s: report %d's sensor time is %lld ns after the last update, not %lld", what, i + 1,
+              (long long)(motion[0].times[i] - last), (long long)(step * (Uint64)(i + 1)));
+    }
+}
+
+/* The open's two sensors, gyro then accelerometer, with no rate */
+static void ExpectSensors(const char *what)
 {
     CHECK(fake_joystick->nsensors == 2 && fake_joystick->sensors[0].type == SDL_SENSOR_GYRO &&
               fake_joystick->sensors[1].type == SDL_SENSOR_ACCEL,
           "%s: %d sensors", what, fake_joystick->nsensors);
     if (fake_joystick->nsensors == 2) {
-        CHECK(fake_joystick->sensors[0].rate == rate && fake_joystick->sensors[1].rate == rate, "%s: sensor rates %f and %f, not %f",
-              what, fake_joystick->sensors[0].rate, fake_joystick->sensors[1].rate, rate);
+        CHECK(fake_joystick->sensors[0].rate == 0.0f && fake_joystick->sensors[1].rate == 0.0f, "%s: sensor rates %f and %f",
+              what, fake_joystick->sensors[0].rate, fake_joystick->sensors[1].rate);
     }
 }
 
 /* 3: the Vader 3 */
-static void TestVader3(Uint8 connection, Uint16 version, float rate, const char *name)
+static void TestVader3(Uint8 connection, Uint16 version, bool wireless, const char *name)
 {
     fake_scenario = name;
     if (!StartV1(28, connection, version, "Flydigi Controller", false)) {
@@ -419,14 +508,21 @@ static void TestVader3(Uint8 connection, Uint16 version, float rate, const char 
     CHECK(fake_device.guid.data[15] == SDL_FLYDIGI_VADER3, "type %d", fake_device.guid.data[15]);
     CHECK(SDL_strcmp(fake_device.name, "Flydigi Vader 3") == 0, "named %s", fake_device.name);
     if (Fake_OpenRecord()) {
-        ExpectSensors("the open", rate);
+        ExpectSensors("the open");
+        CHECK((fake_joystick->connection_state == SDL_JOYSTICK_CONNECTION_WIRELESS) == wireless, "connection state %d",
+              (int)fake_joystick->connection_state);
         CHECK(EnableSensors(true), "the sensors did not turn on: %s", SDL_GetError());
         ExpectMotion("the first report", 4096.0f, -72000.0f, -72000.0f, -1200.0f);
-        CHECK(motion[0].sensor_timestamp == 0 && motion[1].sensor_timestamp == 0, "the first report's sensor time %llu",
-              (unsigned long long)motion[0].sensor_timestamp);
-        ExpectMotion("the second report", 4096.0f, -72000.0f, -72000.0f, -1200.0f);
-        CHECK(motion[0].sensor_timestamp == (Uint64)(SDL_NS_PER_SECOND / (Uint64)rate),
-              "the second report's sensor time %llu", (unsigned long long)motion[0].sensor_timestamp);
+        CHECK(motion[0].times[0] == SDL_MS_TO_NS(fake_now) && motion[1].times[0] == motion[0].times[0],
+              "the first report's sensor time %llu", (unsigned long long)motion[0].times[0]);
+        ExpectMotion("a second update at the same time", 4096.0f, -72000.0f, -72000.0f, -1200.0f);
+        CHECK(motion[0].times[0] > SDL_MS_TO_NS(fake_now), "the sensor clock stood still at %llu",
+              (unsigned long long)motion[0].times[0]);
+        ExpectSpread("four reports in 4 ms", 4, 4, QueueV1Motion);
+        ExpectSpread("three reports in 10 ms", 3, 10, QueueV1Motion);
+        /* Another program's Get Info reply between them is no state report */
+        QueueV1Info();
+        ExpectSpread("two reports in 2 ms and a reply", 2, 2, QueueV1Motion);
         CHECK(EnableSensors(false), "the sensors did not turn off");
         SDL_zeroa(motion);
         QueueV1Motion();
@@ -466,9 +562,9 @@ static void TestNameOnly(void)
     Fake_FreeDevice();
 }
 
-/* A V1 pad with device ID id: its type, its name, and its motion at these
-   scales */
-static void TestModel(Uint8 id, Uint8 type, const char *model, float accel_lsb_per_g, float pitch_dps, float yaw_dps, float roll_dps)
+/* A V1 pad with device ID id: its type, its name, its buttons, and its motion
+   at these scales */
+static void TestModel(Uint8 id, Uint8 type, const char *model, int nbuttons, float accel_lsb_per_g, float pitch_dps, float yaw_dps, float roll_dps)
 {
     char name[64];
 
@@ -482,7 +578,8 @@ static void TestModel(Uint8 id, Uint8 type, const char *model, float accel_lsb_p
     CHECK(fake_device.guid.data[15] == type, "type %d, not %d", fake_device.guid.data[15], type);
     CHECK(SDL_strcmp(fake_device.name, model) == 0, "named %s", fake_device.name);
     if (Fake_OpenRecord()) {
-        ExpectSensors("the open", 500.0f);
+        ExpectSensors("the open");
+        CHECK(fake_joystick->nbuttons == nbuttons, "%d buttons, not %d", fake_joystick->nbuttons, nbuttons);
         CHECK(EnableSensors(true), "the sensors did not turn on: %s", SDL_GetError());
         ExpectMotion("a report", accel_lsb_per_g, pitch_dps, yaw_dps, roll_dps);
     } else {
@@ -493,20 +590,43 @@ static void TestModel(Uint8 id, Uint8 type, const char *model, float accel_lsb_p
     Fake_FreeDevice();
 }
 
-/* 5 and 6: the Vader 3 Pro, the Vader 4 Pro and the Apex 4 editions */
+/* 5, 6 and 16: the Vader 3 Pro, the Vader 4 Pro, the Apex 4 editions and the
+   Direwolf 3 and 4 */
 static void TestModels(void)
 {
     static const Uint8 vader3_pro[] = { 80, 81, 88 };
     static const Uint8 apex4[] = { 84, 86, 87, 92, 93, 102, 103, 104 };
+    const int vader_buttons = SDL_GAMEPAD_NUM_BASE_FLYDIGI_BUTTONS + 2; /* C and Z */
     size_t i;
 
     for (i = 0; i < SDL_arraysize(vader3_pro); ++i) {
-        TestModel(vader3_pro[i], (Uint8)SDL_FLYDIGI_VADER3_PRO, "Flydigi Vader 3 Pro", 4096.0f, -72000.0f, -72000.0f, -1200.0f);
+        TestModel(vader3_pro[i], (Uint8)SDL_FLYDIGI_VADER3_PRO, "Flydigi Vader 3 Pro", vader_buttons, 4096.0f, -72000.0f, -72000.0f, -1200.0f);
     }
-    TestModel(85, (Uint8)SDL_FLYDIGI_VADER4_PRO, "Flydigi Vader 4 Pro", 256.0f, -72000.0f, -72000.0f, -1200.0f);
+    TestModel(85, (Uint8)SDL_FLYDIGI_VADER4_PRO, "Flydigi Vader 4 Pro", vader_buttons, 256.0f, -72000.0f, -72000.0f, -1200.0f);
     for (i = 0; i < SDL_arraysize(apex4); ++i) {
-        TestModel(apex4[i], (Uint8)SDL_FLYDIGI_APEX4, "Flydigi Apex 4", 800.0f, 12750.0f, 12750.0f, -3500.0f);
+        TestModel(apex4[i], (Uint8)SDL_FLYDIGI_APEX4, "Flydigi Apex 4", SDL_GAMEPAD_NUM_BASE_FLYDIGI_BUTTONS, 800.0f, 12750.0f, 12750.0f, -3500.0f);
     }
+    TestModel(95, (Uint8)SDL_FLYDIGI_DIREWOLF_3, "Flydigi Direwolf 3", SDL_GAMEPAD_NUM_SINGLE_PADDLE_BUTTONS, 256.0f, -132000.0f, -130000.0f, -2000.0f);
+    TestModel(132, (Uint8)SDL_FLYDIGI_DIREWOLF_4, "Flydigi Direwolf 4", SDL_GAMEPAD_NUM_SINGLE_PADDLE_BUTTONS, 256.0f, -132000.0f, -130000.0f, -2000.0f);
+}
+
+/* 16: the Direwolf 3 on the receiver, with its own firmware numbers */
+static void TestDirewolf3Receiver(void)
+{
+    fake_scenario = "Direwolf 3 on the receiver, firmware 0x5315";
+    if (!StartV1(95, 0, 0x5315, "Flydigi Controller", false)) {
+        CHECK(false, "the pad did not start: %s", SDL_GetError());
+        Fake_FreeDevice();
+        return;
+    }
+    if (Fake_OpenRecord()) {
+        CHECK(Reported() == 0x5315, "the open reported 0x%04x", Reported());
+        CHECK(fake_joystick->connection_state == SDL_JOYSTICK_CONNECTION_WIRELESS, "connection state %d", (int)fake_joystick->connection_state);
+    } else {
+        CHECK(false, "the open failed: %s", SDL_GetError());
+    }
+    CHECK(fake_unexpected == 0, "%d unexpected requests", fake_unexpected);
+    Fake_FreeDevice();
 }
 
 /* 8: a state report with 0xEC in byte 15 ahead of the reply at the init */
@@ -528,7 +648,7 @@ static void TestDecoyAtInit(void)
     CHECK(v1_info_writes == 1, "%d Get Info requests", v1_info_writes);
     if (Fake_OpenRecord()) {
         CHECK(Reported() == 0x6409, "the open reported 0x%04x", Reported());
-        ExpectSensors("the open", 500.0f);
+        ExpectSensors("the open");
     } else {
         CHECK(false, "the open failed: %s", SDL_GetError());
     }
@@ -596,7 +716,8 @@ static void TestLateIdentity(Uint8 id, Uint8 type, const char *model, int nbutto
     if (Fake_OpenRecord()) {
         CHECK(fake_joystick->nbuttons == nbuttons, "%d buttons, not %d", fake_joystick->nbuttons, nbuttons);
         CHECK(Reported() == 0x6409, "the second open reported 0x%04x", Reported());
-        ExpectSensors("the second open", 1000.0f);
+        ExpectSensors("the second open");
+        CHECK(fake_joystick->connection_state == SDL_JOYSTICK_CONNECTION_WIRELESS, "connection state %d", (int)fake_joystick->connection_state);
         CHECK(EnableSensors(true), "the sensors did not turn on: %s", SDL_GetError());
         ExpectMotion("a report", accel_lsb_per_g, pitch_dps, yaw_dps, roll_dps);
 
@@ -652,8 +773,8 @@ static void TestLateUnknownID(void)
 {
     SDL_JoystickID first;
 
-    fake_scenario = "late device ID 95, not in the table";
-    if (StartLate(95, "Flydigi VADER3")) {
+    fake_scenario = "late device ID 96, not in the table";
+    if (StartLate(96, "Flydigi VADER3")) {
         first = fake_joystick->instance_id;
         AnswerLate();
         CHECK(fake_device.num_joysticks == 1 && fake_device.joysticks[0] != first, "the joystick did not connect again");
@@ -781,7 +902,7 @@ static void TestInitStall(void)
         CHECK(fake_device.guid.data[15] == SDL_FLYDIGI_VADER3, "type %d", fake_device.guid.data[15]);
         Fake_CloseRecord();
         if (Fake_OpenRecord()) {
-            ExpectSensors("the open after the reply", 1000.0f);
+            ExpectSensors("the open after the reply");
         } else {
             CHECK(false, "the second open failed: %s", SDL_GetError());
         }
@@ -792,8 +913,9 @@ static void TestInitStall(void)
     Fake_FreeDevice();
 }
 
-/* 11: a V2 pad's sensor rate */
-static void TestV2Rate(Uint16 product, Uint8 id, Uint8 connection, float rate, const char *name)
+/* 11: a V2 pad's sensors. Its first update after the open also reads the
+   replies to the heartbeat's requests. */
+static void TestV2Sensors(Uint16 product, Uint8 id, Uint8 connection, const char *name)
 {
     fake_scenario = name;
     v1_decoy = false;
@@ -807,10 +929,115 @@ static void TestV2Rate(Uint16 product, Uint8 id, Uint8 connection, float rate, c
     /* The status reply arrives with the next update */
     Fake_UpdateDevice();
     if (Fake_OpenRecord()) {
-        ExpectSensors("the open", rate);
+        ExpectSensors("the open");
+        CHECK((fake_joystick->connection_state == SDL_JOYSTICK_CONNECTION_WIRELESS) == (connection == 1), "connection state %d",
+              (int)fake_joystick->connection_state);
+        CHECK(EnableSensors(true), "the sensors did not turn on: %s", SDL_GetError());
+        ExpectSpread("four reports in 8 ms with the heartbeat", 4, 8, QueueV2State);
+        ExpectSpread("five reports in 5 ms", 5, 5, QueueV2State);
     } else {
         CHECK(false, "the open failed: %s", SDL_GetError());
     }
+    CHECK(fake_unexpected == 0, "%d unexpected requests", fake_unexpected);
+    Fake_FreeDevice();
+}
+
+static bool Rumble(Uint16 low, Uint16 high)
+{
+    bool result;
+
+    SDL_LockJoysticks();
+    result = SDL_HIDAPI_DriverFlydigi.RumbleJoystick(&fake_device, fake_joystick, low, high);
+    SDL_UnlockJoysticks();
+    return result;
+}
+
+/* The number of rumble writes so far, and the last one's time and values */
+static void ExpectRumble(const char *what, int count, Uint64 when, Uint8 low, Uint8 high)
+{
+    CHECK(num_rumbles == count, "%s: %d rumble writes, not %d", what, num_rumbles, count);
+    if (count > 0 && num_rumbles == count) {
+        CHECK(rumbles[count - 1].time == when && rumbles[count - 1].values[0] == low && rumbles[count - 1].values[1] == high &&
+                  rumbles[count - 1].values[2] == 0 && rumbles[count - 1].values[3] == 0,
+              "%s: %d %d %d %d at %llu, not %d %d 0 0 at %llu", what, rumbles[count - 1].values[0], rumbles[count - 1].values[1],
+              rumbles[count - 1].values[2], rumbles[count - 1].values[3], (unsigned long long)rumbles[count - 1].time, low, high,
+              (unsigned long long)when);
+    }
+}
+
+/* 14 and 15 */
+static void TestRumble(Uint16 vendor, Uint16 product, const char *name)
+{
+    Uint64 start;
+
+    fake_scenario = name;
+    if (!StartPad(vendor, product, 0x7150)) {
+        CHECK(false, "the pad did not start: %s", SDL_GetError());
+        Fake_FreeDevice();
+        return;
+    }
+    Fake_UpdateDevice();
+    if (!Fake_OpenRecord()) {
+        CHECK(false, "the open failed: %s", SDL_GetError());
+        Fake_FreeDevice();
+        return;
+    }
+
+    start = fake_now;
+    CHECK(Rumble(0x1000, 0x2000), "the rumble failed: %s", SDL_GetError());
+    ExpectRumble("the first change", 1, start, 0x10, 0x20);
+    fake_now = start + 10;
+    CHECK(Rumble(0x8000, 0x0100), "the rumble failed: %s", SDL_GetError());
+    fake_now = start + 20;
+    CHECK(Rumble(0x3000, 0x4000), "the rumble failed: %s", SDL_GetError());
+    fake_now = start + 49;
+    Fake_UpdateDevice();
+    ExpectRumble("two more within 50 ms", 1, start, 0x10, 0x20);
+    fake_now = start + 50;
+    Fake_UpdateDevice();
+    ExpectRumble("50 ms after the first", 2, start + 50, 0x80, 0x40);
+    fake_now = start + 99;
+    Fake_UpdateDevice();
+    ExpectRumble("99 ms after the first", 2, start + 50, 0x80, 0x40);
+    fake_now = start + 100;
+    Fake_UpdateDevice();
+    ExpectRumble("100 ms after the first", 3, start + 100, 0x30, 0x40);
+    fake_now = start + 200;
+    Fake_UpdateDevice();
+    ExpectRumble("with nothing left to send", 3, start + 100, 0x30, 0x40);
+
+    /* A stop, 10 ms after a change and 5 ms after another that waits, and the
+       close right after it. The close sends the stop, not the stronger change
+       that waited. The write is still on its way when the driver looks. */
+    start = fake_now;
+    CHECK(Rumble(0xFFFF, 0xFFFF), "the rumble failed: %s", SDL_GetError());
+    fake_now = start + 5;
+    CHECK(Rumble(0x6000, 0x7000), "the rumble failed: %s", SDL_GetError());
+    fake_now = start + 10;
+    CHECK(Rumble(0, 0), "the rumble failed: %s", SDL_GetError());
+    ExpectRumble("a stop within 50 ms", 4, start, 0xFF, 0xFF);
+    SDL_SetAtomicInt(&fake_device.rumble_pending, 1);
+    Fake_CloseRecord();
+    ExpectRumble("the close", 5, start + 10, 0, 0);
+    CHECK(fake_now == start + 40, "the close gave the stop %d ms, not 30", (int)(fake_now - start - 10));
+
+    /* A close with nothing waiting sends nothing and does not wait */
+    SDL_SetAtomicInt(&fake_device.rumble_pending, 0);
+    if (Fake_OpenRecord()) {
+        start = fake_now;
+        CHECK(Rumble(0x5000, 0), "the rumble failed: %s", SDL_GetError());
+        ExpectRumble("a change after the second open", 6, start, 0x50, 0);
+        fake_now = start + 50;
+        Fake_UpdateDevice();
+        SDL_SetAtomicInt(&fake_device.rumble_pending, 1);
+        Fake_CloseRecord();
+        SDL_SetAtomicInt(&fake_device.rumble_pending, 0);
+        ExpectRumble("the second close", 6, start, 0x50, 0);
+        CHECK(fake_now == start + 50, "the second close waited %d ms", (int)(fake_now - start - 50));
+    } else {
+        CHECK(false, "the second open failed: %s", SDL_GetError());
+    }
+    CHECK(v1_other_writes == 0, "%d commands other than Get Info and rumble", v1_other_writes);
     CHECK(fake_unexpected == 0, "%d unexpected requests", fake_unexpected);
     Fake_FreeDevice();
 }
@@ -827,11 +1054,13 @@ int main(int argc, char *argv[])
 
     TestV2();
     TestV1();
-    TestVader3(1, 0x6409, 500.0f, "Vader 3 on a cable");
-    TestVader3(0, 0x6409, 1000.0f, "Vader 3 on the receiver");
-    TestVader3(0, 0x6049, 500.0f, "Vader 3 on the receiver, firmware below 0x6400");
+    TestVader3(1, 0x6409, false, "Vader 3 on a cable");
+    TestVader3(0, 0x6409, true, "Vader 3 on the receiver");
+    TestVader3(0, 0x6050, true, "Vader 3 on the receiver, firmware 0x6050");
+    TestVader3(0, 0x6049, false, "Vader 3 on the receiver, firmware 0x6049");
     TestNameOnly();
     TestModels();
+    TestDirewolf3Receiver();
     TestDecoyAtInit();
     TestLateIdentity(28, (Uint8)SDL_FLYDIGI_VADER3, "Flydigi Vader 3", SDL_GAMEPAD_NUM_BASE_FLYDIGI_BUTTONS + 2,
                      4096.0f, -72000.0f, -72000.0f, -1200.0f);
@@ -842,10 +1071,12 @@ int main(int argc, char *argv[])
     TestDecoyLate();
     TestRetryBackoff();
     TestInitStall();
-    TestV2Rate(USB_PRODUCT_FLYDIGI_V2_APEX, 128, 0, 970.0f, "Apex 5 wired");
-    TestV2Rate(USB_PRODUCT_FLYDIGI_V2_APEX, 128, 1, 295.0f, "Apex 5 wireless");
-    TestV2Rate(USB_PRODUCT_FLYDIGI_V2_APEX6, 149, 0, 970.0f, "Apex 6 wired");
-    TestV2Rate(USB_PRODUCT_FLYDIGI_V2_VADER, 130, 1, 500.0f, "Vader 5 Pro wireless");
+    TestV2Sensors(USB_PRODUCT_FLYDIGI_V2_APEX, 128, 0, "Apex 5 wired");
+    TestV2Sensors(USB_PRODUCT_FLYDIGI_V2_APEX, 128, 1, "Apex 5 wireless");
+    TestV2Sensors(USB_PRODUCT_FLYDIGI_V2_APEX6, 149, 0, "Apex 6 wired");
+    TestV2Sensors(USB_PRODUCT_FLYDIGI_V2_VADER, 130, 1, "Vader 5 Pro wireless");
+    TestRumble(USB_VENDOR_FLYDIGI_V1, USB_PRODUCT_FLYDIGI_V1_GAMEPAD, "rumble on a V1 pad");
+    TestRumble(USB_VENDOR_FLYDIGI_V2, USB_PRODUCT_FLYDIGI_V2_VADER, "rumble on a V2 pad");
 
     SDL_Quit();
     return Fake_Finish("testflydigifirmware");
